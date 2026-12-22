@@ -2,7 +2,7 @@
   <img src="src/AgyDesk.App/Assets/appicon.png" width="96" alt="AgyDesk Icon" />
 </p>
 
-<h1 align="center">AgyDesk v1 (v1.0.2)</h1>
+<h1 align="center">AgyDesk v1 (v1.0.3)</h1>
 
 <p align="center">
   Portable Windows desktop workspace dedicated to Google Antigravity CLI (<code>agy acp</code>), built with .NET 10, Avalonia UI 12, and CommunityToolkit.Mvvm.
@@ -56,7 +56,7 @@
 - **Portable `agy.exe` Manager & Isolated Dual Authentication:** Automatically detects `agy.exe` across custom path, portable `data/bin/agy.exe`, Windows default `%LOCALAPPDATA%\agy\bin`, and system `PATH`. Features three state-aware actions (**`Install`** portable into `data/bin/`, **`Update`** from Google's official manifest with mandatory **SHA-512** verification when a newer CLI version is available, and **`Add PATH`** to register the CLI in Windows User `PATH`), plus isolated **Google Account** login (`data/agy-home/.gemini/`, separate from Antigravity App) and DPAPI-encrypted **Gemini API Key** authentication (`data/agy-apikey-gemini/`).
 - **Conversation Rewind / Undo (`/rewind`, `/undo`, `Esc`×2):** Jump back to any earlier user turn via slash commands, the message action bar, or double-`Esc` when idle — restoring the selected prompt (and attachments) to the composer and optionally rolling back multi-turn workspace file edits and newly created files safely within the workspace root.
 - **Live Quota & Floating Composer:** Real-time model group quotas from `agy usage --json` in both the Model Picker `View Usage` hover card and Settings `Token Usage` tab, paired with Project & Git branch/worktree selectors, `+ Add Context`, clipboard screenshot paste (`Ctrl+V`), drag-and-drop image attachments with thumbnails & lightbox preview, `Agent` / `Chat-only` toggle, Local Permissions (`Request Review`, `Auto`, `Turbo`), 60 FPS smooth streaming pacer, top-center in-app toast notifications, and **Tiktoken (`o200k_base`)** context ring.
-- **Interleaved Agentic Timeline & Diff Side Panel:** Chronological narration and collapsible `Worked for ...` activity blocks, file-type badges, minimalist `Thought process` toggle, stable sticky auto-scroll in Chat with `VirtualizingStackPanel` virtualization across Review Diff and Live Logs, **`AvaloniaEdit 12`** code blocks with background **TextMateSharp** syntax highlighting, and per-turn `N files changed +N -M` summary cards opening **DiffPlex** word-level diffs in the resizable Side Panel.
+- **Interleaved Agentic Timeline & Diff Side Panel:** Chronological narration and collapsible `Worked for ...` activity blocks, file-type badges, minimalist `Thought process` toggle, stable sticky auto-scroll with **Reverse Infinite Scroll + Sliding Window** in Chat (`VirtualizingStackPanel` virtualization across Review Diff and Live Logs), **`AvaloniaEdit 12`** code blocks with background **TextMateSharp** syntax highlighting, and per-turn `N files changed +N -M` summary cards opening **DiffPlex** word-level diffs in the resizable Side Panel.
 - **Productivity, Security & Portability:** Resizable auto-fit sidebar, 3-level collapsible `Projects` tree, right-click `Rename Conversation`, instant **SQLite FTS5** search (`Ctrl+K`), **Open IDE** targeting **Zed IDE**, MCP plugin manager (with `ProcessStartInfo.ArgumentList` quoted-argument parsing), **Cronos** Automations scheduler, fail-closed SSH `known_hosts`/fingerprint host-key verification, scoped `SecretRedactor` log sanitization, native Windows toast notifications with custom sound, `ForceSmoothAnimations` override, cross-thread-safe single-instance named Mutex guard, and GitHub Releases updater with strict repo/CDN checks and `.sha256` verification.
 
 ## Supported Capabilities
@@ -75,7 +75,7 @@
 
 ## Portable Setup & Directory Layout
 
-Download `AgyDesk.exe` (or extract `AgyDesk-v1.0.2-win-x64-portable.zip`) into any writable folder and run it directly:
+Download `AgyDesk.exe` (or extract `AgyDesk-v1.0.3-win-x64-portable.zip`) into any writable folder and run it directly:
 
 ```text
 AgyDesk/
