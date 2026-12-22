@@ -1,0 +1,1063 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
+using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
+using Avalonia.Media.Transformation;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using AgyDesk.App.ViewModels;
+using AgyDesk.Core.Agent;
+using AgyDesk.Core.Models;
+using AgyDesk.Core.Storage;
+
+namespace AgyDesk.App.Views;
+
+public sealed partial class ChatView : UserControl
+{
+    private bool _isPointerInUsageArea;
+    private int _usageHoverCloseVersion;
+    private bool _isPointerInOrchestratorArea;
+    private int _orchestratorHoverCloseVersion;
+    private bool _isPointerInEffortArea;
+    private int _effortHoverCloseVersion;
+    private bool _isScrollNavActive;
+    private bool _isPointerInScrollNav;
+    private int _scrollNavHideVersion;
+    private bool _isAutoScrollPinned = true;
+    private bool _isProgrammaticScroll;
+    private bool _scrollToBottomQueued;
+    private double _lastProgrammaticTargetY;
+    private long _lastProgrammaticScrollTickMs;
+    private ScrollViewer? _chatScrollViewer;
+    private MainWindowViewModel? _subscribedVm;
+    private CancellationTokenSource? _detachCts;
+
+    public ChatView()
+    {
+        InitializeComponent();
+        // Gunakan Tunneling agar Enter mengirim pesan dan Ctrl+V menangani paste gambar sebelum TextBox memprosesnya
+        PromptBox.AddHandler(InputElement.KeyDownEvent, OnPromptPreviewKeyDown, RoutingStrategies.Tunnel);
+        AddHandler(InputElement.KeyDownEvent, OnChatViewKeyDown, RoutingStrategies.Bubble);
+        ComposerCard.AddHandler(DragDrop.DragOverEvent, OnComposerDragOver);
+        ComposerCard.AddHandler(DragDrop.DropEvent, OnComposerDrop);
+        MessagesItemsControl.TemplateApplied += OnMessagesTemplateApplied;
+        DataContextChanged += OnChatDataContextChanged;
+        AttachVmSubscription();
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        AttachVmSubscription();
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        CancelDetachCts();
+        if (_subscribedVm is not null)
+        {
+            _subscribedVm.ScrollToBottomRequested -= OnScrollToBottomRequested;
+            _subscribedVm = null;
+        }
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private CancellationToken GetDetachToken()
+    {
+        if (_detachCts is null || _detachCts.IsCancellationRequested)
+        {
+            _detachCts?.Dispose();
+            _detachCts = new CancellationTokenSource();
+        }
+        return _detachCts.Token;
+    }
+
+    private void CancelDetachCts()
+    {
+        var previous = _detachCts;
+        _detachCts = null;
+        if (previous is not null)
+        {
+            try { previous.Cancel(); }
+            catch (ObjectDisposedException) { }
+            previous.Dispose();
+        }
+    }
+
+    private async Task ScheduleUiDelayAsync(int delayMs, Action action)
+    {
+        var ct = GetDetachToken();
+        try
+        {
+            await Task.Delay(delayMs, ct);
+            if (!ct.IsCancellationRequested && VisualRoot is not null)
+            {
+                action();
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnMessagesTemplateApplied(object? sender, TemplateAppliedEventArgs e)
+    {
+        if (_chatScrollViewer is not null)
+        {
+            _chatScrollViewer.ScrollChanged -= OnChatScrollChanged;
+        }
+
+        _chatScrollViewer = e.NameScope.Find<ScrollViewer>("PART_ScrollViewer");
+        if (_chatScrollViewer is not null)
+        {
+            _chatScrollViewer.ScrollChanged += OnChatScrollChanged;
+            if (_isAutoScrollPinned)
+            {
+                OnScrollToBottomRequested(false);
+            }
+        }
+    }
+
+    private MainWindowViewModel? Vm => DataContext as MainWindowViewModel;
+
+    private void OnChatDataContextChanged(object? sender, EventArgs e)
+    {
+        AttachVmSubscription();
+    }
+
+    private void AttachVmSubscription()
+    {
+        if (ReferenceEquals(_subscribedVm, Vm)) return;
+        if (_subscribedVm is not null)
+        {
+            _subscribedVm.ScrollToBottomRequested -= OnScrollToBottomRequested;
+        }
+        _subscribedVm = Vm;
+        if (_subscribedVm is not null)
+        {
+            _subscribedVm.ScrollToBottomRequested += OnScrollToBottomRequested;
+        }
+    }
+
+    private void OnScrollToBottomRequested(bool force)
+    {
+        if (force)
+        {
+            _isAutoScrollPinned = true;
+        }
+        if (!_isAutoScrollPinned || _scrollToBottomQueued)
+        {
+            return;
+        }
+
+        _scrollToBottomQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            _scrollToBottomQueued = false;
+            if (_isAutoScrollPinned)
+            {
+                ScrollToBottomCore();
+            }
+        }, DispatcherPriority.Render);
+    }
+
+    private void ScrollToBottomCore()
+    {
+        if (_isProgrammaticScroll || _chatScrollViewer is not { } sv) return;
+        var targetY = Math.Max(0.0, sv.Extent.Height - sv.Viewport.Height);
+        if (Math.Abs(sv.Offset.Y - targetY) <= 0.5)
+        {
+            return;
+        }
+
+        _isProgrammaticScroll = true;
+        try
+        {
+            _lastProgrammaticTargetY = targetY;
+            _lastProgrammaticScrollTickMs = Environment.TickCount64;
+            sv.Offset = new Vector(sv.Offset.X, targetY);
+        }
+        finally
+        {
+            _isProgrammaticScroll = false;
+        }
+
+        if (_isScrollNavActive || _isPointerInScrollNav)
+        {
+            UpdateScrollButtonsVisibility();
+        }
+    }
+
+    private bool HasHigherWindowOverlayOpen()
+        => Vm is not null &&
+           (Vm.IsRewindModalOpen || Vm.IsRenameModalOpen || Vm.IsConfirmOpen ||
+            Vm.IsSearchOpen || Vm.IsAboutOpen || Vm.IsSettingsOpen);
+
+    private void OnChatViewKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (Vm is null) return;
+
+        if (e.Key == Key.Escape && Vm.IsImagePreviewOpen && !HasHigherWindowOverlayOpen())
+        {
+            e.Handled = true;
+            Vm.CloseImagePreviewCommand.Execute(null);
+            return;
+        }
+
+        var isPaste = (e.Key == Key.V && e.KeyModifiers == KeyModifiers.Control) ||
+                      (e.Key == Key.Insert && e.KeyModifiers == KeyModifiers.Shift);
+        if (isPaste && e.Source is not TextBox)
+        {
+            e.Handled = true;
+            _ = HandlePromptPasteAsync(fallbackToTextBoxPaste: false);
+        }
+    }
+
+    private void OnPromptPreviewKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (Vm is null) return;
+
+        if (e.Key == Key.Escape && Vm.IsImagePreviewOpen && !HasHigherWindowOverlayOpen())
+        {
+            e.Handled = true;
+            Vm.CloseImagePreviewCommand.Execute(null);
+            return;
+        }
+
+        var isPaste = (e.Key == Key.V && e.KeyModifiers == KeyModifiers.Control) ||
+                      (e.Key == Key.Insert && e.KeyModifiers == KeyModifiers.Shift);
+        if (isPaste)
+        {
+            e.Handled = true;
+            _ = HandlePromptPasteAsync(fallbackToTextBoxPaste: true);
+            return;
+        }
+
+        if (e.Key == Key.Enter)
+        {
+            var hasShift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+            var hasOtherMods = e.KeyModifiers.HasFlag(KeyModifiers.Control) || e.KeyModifiers.HasFlag(KeyModifiers.Alt);
+
+            if (!hasShift && !hasOtherMods)
+            {
+                if (Vm.IsAutocompleteOpen && Vm.AutocompleteSuggestions.Count > 0)
+                {
+                    e.Handled = true;
+                    Vm.ApplySuggestionCommand.Execute(Vm.AutocompleteSuggestions[0]);
+                    return;
+                }
+
+                if (!Vm.IsGenerating)
+                {
+                    e.Handled = true;
+                    _ = Vm.SendMessageCommand.ExecuteAsync(null);
+                    return;
+                }
+            }
+            else if (hasShift && !hasOtherMods)
+            {
+                var (handled, newText, newCaret) = ComposerListHelper.HandleShiftEnter(PromptBox.Text, PromptBox.CaretIndex);
+                if (handled)
+                {
+                    e.Handled = true;
+                    Vm.PromptText = newText;
+                    PromptBox.Text = newText;
+                    PromptBox.CaretIndex = Math.Clamp(newCaret, 0, newText.Length);
+                    return;
+                }
+            }
+        }
+        else if (e.Key == Key.Escape)
+        {
+            if (Vm.IsAutocompleteOpen)
+            {
+                Vm.IsAutocompleteOpen = false;
+                e.Handled = true;
+            }
+        }
+    }
+
+    private async void OnPickNewProjectClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            ProjectSelectorButton.Flyout?.Hide();
+            var top = TopLevel.GetTopLevel(this);
+            if (top is null || Vm is null) return;
+
+            var folders = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = "Select Project Folder",
+                AllowMultiple = false
+            });
+
+            var path = folders.FirstOrDefault()?.TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                Vm.AddProjectFolder(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            Vm?.ShowToast($"Failed to pick project folder: {ex.Message}", "error");
+        }
+    }
+
+    private void OnSelectLocalHostClick(object? sender, RoutedEventArgs e)
+    {
+        HostSelectorButton.Flyout?.Hide();
+        Vm?.SelectLocalHostCommand.Execute(null);
+    }
+
+    private void OnSelectSshHostClick(object? sender, RoutedEventArgs e)
+    {
+        HostSelectorButton.Flyout?.Hide();
+        if (sender is Button { Tag: SshHostConfig host })
+        {
+            Vm?.SelectSshHostCommand.Execute(host);
+        }
+    }
+
+    private void OnManageSshHostsClick(object? sender, RoutedEventArgs e)
+    {
+        HostSelectorButton.Flyout?.Hide();
+        Vm?.OpenSettingsCommand.Execute("Ssh");
+    }
+
+    private void OnSelectProjectClick(object? sender, RoutedEventArgs e)
+    {
+        ProjectSelectorButton.Flyout?.Hide();
+        if (sender is Button { Tag: ProjectItem proj })
+        {
+            Vm?.SelectProjectCommand.Execute(proj);
+        }
+    }
+
+    private void OnSelectNoProjectClick(object? sender, RoutedEventArgs e)
+    {
+        ProjectSelectorButton.Flyout?.Hide();
+        Vm?.SelectProjectCommand.Execute(null);
+    }
+
+    private void OnCheckoutBranchClick(object? sender, RoutedEventArgs e)
+    {
+        BranchSelectorButton.Flyout?.Hide();
+        if (sender is Button { Tag: string branch })
+        {
+            _ = Vm?.CheckoutBranchCommand.ExecuteAsync(branch);
+        }
+    }
+
+    private void OnCreateWorktreeClick(object? sender, RoutedEventArgs e)
+    {
+        BranchSelectorButton.Flyout?.Hide();
+        _ = Vm?.CreateWorktreeCommand.ExecuteAsync(null);
+    }
+
+    private void OnInsertPrefixClick(object? sender, RoutedEventArgs e)
+    {
+        AddContextButton.Flyout?.Hide();
+        if (sender is Button { Tag: string prefix })
+        {
+            Vm?.InsertPrefixCommand.Execute(prefix);
+            PromptBox.Focus();
+        }
+    }
+
+    private void OnAttachGitDiffClick(object? sender, RoutedEventArgs e)
+    {
+        AddContextButton.Flyout?.Hide();
+        _ = Vm?.AttachGitDiffCommand.ExecuteAsync(null);
+    }
+
+    private void OnSelectWorkspaceModeClick(object? sender, RoutedEventArgs e)
+    {
+        WorkspaceModeButton.Flyout?.Hide();
+        if (sender is Button { Tag: string mode })
+        {
+            Vm?.SetWorkspaceModeCommand.Execute(mode);
+        }
+    }
+
+    private void OnSelectPermissionClick(object? sender, RoutedEventArgs e)
+    {
+        PermissionSelectorButton.Flyout?.Hide();
+        if (sender is Button { Tag: string mode })
+        {
+            Vm?.SetPermissionModeCommand.Execute(mode);
+        }
+    }
+
+    private async Task HandlePromptPasteAsync(bool fallbackToTextBoxPaste)
+    {
+        var vm = Vm;
+        var top = TopLevel.GetTopLevel(this);
+        var clipboard = top?.Clipboard;
+
+        if (vm is null || clipboard is null)
+        {
+            if (fallbackToTextBoxPaste)
+            {
+                await Dispatcher.UIThread.InvokeAsync(() => PromptBox.Paste());
+            }
+            return;
+        }
+
+        // 1. Prioritas utama: bitmap langsung dari clipboard Windows (Snipping Tool, Win+Shift+S, Copy Image)
+        try
+        {
+            using var bitmap = await clipboard.TryGetBitmapAsync();
+            if (bitmap is not null)
+            {
+                using var ms = new MemoryStream();
+                bitmap.Save(ms, PngBitmapEncoderOptions.Default);
+                var bytes = ms.ToArray();
+                if (bytes.Length > 0)
+                {
+                    var width = bitmap.PixelSize.Width;
+                    var height = bitmap.PixelSize.Height;
+                    await Dispatcher.UIThread.InvokeAsync(() => vm.AttachClipboardImage(bytes, width, height));
+                    return;
+                }
+            }
+        }
+        catch
+        {
+            // Clipboard mungkin terkunci sementara atau tidak berisi bitmap standar
+        }
+
+        // 2. Fallback: raw format PNG dari aplikasi browser/screenshot tertentu
+        try
+        {
+            var pngFormat = DataFormat.CreateBytesPlatformFormat("PNG");
+            var pngBytes = await clipboard.TryGetValueAsync(pngFormat);
+            if (pngBytes is { Length: > 0 })
+            {
+                var width = 0;
+                var height = 0;
+                try
+                {
+                    using var ms = new MemoryStream(pngBytes);
+                    using var bmp = new Bitmap(ms);
+                    width = bmp.PixelSize.Width;
+                    height = bmp.PixelSize.Height;
+                }
+                catch { }
+
+                await Dispatcher.UIThread.InvokeAsync(() => vm.AttachClipboardImage(pngBytes, width, height));
+                return;
+            }
+        }
+        catch
+        {
+        }
+
+        // 3. Fallback: file gambar yang di-copy dari File Explorer
+        try
+        {
+            var files = await clipboard.TryGetFilesAsync();
+            if (files is { Length: > 0 })
+            {
+                var imagePaths = files
+                    .Select(f => f.TryGetLocalPath())
+                    .Where(p => !string.IsNullOrWhiteSpace(p) && ImageAttachmentHelper.IsSupportedImageExtension(p!))
+                    .Cast<string>()
+                    .ToList();
+
+                if (imagePaths.Count > 0)
+                {
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        foreach (var path in imagePaths)
+                        {
+                            vm.AttachImageFile(path);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        // 4. Bila bukan gambar, lanjutkan paste teks normal bawaan TextBox
+        if (fallbackToTextBoxPaste)
+        {
+            await Dispatcher.UIThread.InvokeAsync(() => PromptBox.Paste());
+        }
+    }
+
+    private void OnComposerDragOver(object? sender, DragEventArgs e)
+    {
+        if (e.DataTransfer.Contains(DataFormat.File))
+        {
+            e.DragEffects = DragDropEffects.Copy;
+            e.Handled = true;
+        }
+        else
+        {
+            e.DragEffects = DragDropEffects.None;
+        }
+    }
+
+    private void OnComposerDrop(object? sender, DragEventArgs e)
+    {
+        if (Vm is null) return;
+        try
+        {
+            var files = e.DataTransfer.TryGetFiles();
+            if (files is null || files.Length == 0) return;
+
+            foreach (var f in files)
+            {
+                var path = f.TryGetLocalPath();
+                if (string.IsNullOrWhiteSpace(path)) continue;
+                if (ImageAttachmentHelper.IsSupportedImageExtension(path))
+                {
+                    Vm.AttachImageFile(path);
+                }
+                else
+                {
+                    Vm.AttachFile(path);
+                }
+            }
+            e.Handled = true;
+        }
+        catch
+        {
+        }
+    }
+
+    private async void OnAttachImagesClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            AddContextButton.Flyout?.Hide();
+            var top = TopLevel.GetTopLevel(this);
+            if (top is null || Vm is null) return;
+
+            var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Attach Images",
+                AllowMultiple = true,
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("Images")
+                    {
+                        Patterns = ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif", "*.bmp"]
+                    }
+                ]
+            });
+
+            foreach (var f in files)
+            {
+                var path = f.TryGetLocalPath();
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    Vm.AttachImageFile(path);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Vm?.ShowToast($"Failed to attach images: {ex.Message}", "error");
+        }
+    }
+
+    private async void OnAttachFilesClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            AddContextButton.Flyout?.Hide();
+            var top = TopLevel.GetTopLevel(this);
+            if (top is null || Vm is null) return;
+
+            var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = "Attach Files",
+                AllowMultiple = true
+            });
+
+            foreach (var f in files)
+            {
+                var path = f.TryGetLocalPath();
+                if (!string.IsNullOrWhiteSpace(path))
+                {
+                    Vm.AttachFile(path);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Vm?.ShowToast($"Failed to attach files: {ex.Message}", "error");
+        }
+    }
+
+    private async void OnAttachFolderClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            AddContextButton.Flyout?.Hide();
+            var top = TopLevel.GetTopLevel(this);
+            if (top is null || Vm is null) return;
+
+            var folders = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
+            {
+                Title = "Attach Folder",
+                AllowMultiple = false
+            });
+
+            var path = folders.FirstOrDefault()?.TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                Vm.AttachFolder(path);
+            }
+        }
+        catch (Exception ex)
+        {
+            Vm?.ShowToast($"Failed to attach folder: {ex.Message}", "error");
+        }
+    }
+
+    private async void OnCopyMessageClick(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (sender is Button { Tag: string text })
+            {
+                var top = TopLevel.GetTopLevel(this);
+                if (top?.Clipboard is not null)
+                {
+                    await top.Clipboard.SetTextAsync(text);
+                    Vm?.ShowToast("Copied response to clipboard.", "success");
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Vm?.ShowToast($"Failed to copy to clipboard: {ex.Message}", "warn");
+        }
+    }
+
+    private void OnFeedbackUpClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+        {
+            Vm?.SetMessageFeedbackCommand.Execute($"{id}|Up");
+        }
+    }
+
+    private void OnFeedbackDownClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string id })
+        {
+            Vm?.SetMessageFeedbackCommand.Execute($"{id}|Down");
+        }
+    }
+
+    private void OnScrollTopClick(object? sender, RoutedEventArgs e)
+    {
+        _isAutoScrollPinned = false;
+        _chatScrollViewer?.ScrollToHome();
+        UpdateScrollButtonsVisibility();
+    }
+
+    private void OnScrollBottomClick(object? sender, RoutedEventArgs e)
+    {
+        _isAutoScrollPinned = true;
+        ScrollToBottomCore();
+        UpdateScrollButtonsVisibility();
+    }
+
+    private void OnChatScrollChanged(object? sender, ScrollChangedEventArgs e)
+    {
+        if (_isProgrammaticScroll || _chatScrollViewer is not { } sv)
+        {
+            return;
+        }
+
+        var maxOffset = sv.Extent.Height - sv.Viewport.Height;
+        if (maxOffset <= 48.0)
+        {
+            _isAutoScrollPinned = true;
+            _isScrollNavActive = false;
+            ApplyScrollButtonState(ScrollUpButton, false, -6);
+            ApplyScrollButtonState(ScrollDownButton, false, 6);
+            return;
+        }
+
+        // Abaikan notifikasi scroll-down tertunda yang berasal dari auto-scroll programatik
+        if (e.OffsetDelta.Y > 0 &&
+            Math.Abs(e.ExtentDelta.Y) <= 0.5 &&
+            Math.Abs(e.ViewportDelta.Y) <= 0.5 &&
+            Environment.TickCount64 - _lastProgrammaticScrollTickMs <= 200 &&
+            Math.Abs(sv.Offset.Y - _lastProgrammaticTargetY) <= 4.0)
+        {
+            return;
+        }
+
+        var (nextPinned, isManualScroll) = ChatScrollVisibilityHelper.UpdateAutoScrollPin(
+            _isAutoScrollPinned,
+            sv.Offset.Y,
+            sv.Extent.Height,
+            sv.Viewport.Height,
+            e.OffsetDelta.Y,
+            e.ExtentDelta.Y,
+            e.ViewportDelta.Y);
+
+        _isAutoScrollPinned = nextPinned;
+
+        var isLayoutChange = Math.Abs(e.ExtentDelta.Y) > 0.5 || Math.Abs(e.ViewportDelta.Y) > 0.5;
+        if (isLayoutChange && !isManualScroll)
+        {
+            if (_isAutoScrollPinned)
+            {
+                // Sinkronkan offset langsung di siklus layout agar frame berikutnya tidak memantul 1 frame terlambat
+                ScrollToBottomCore();
+            }
+            return;
+        }
+
+        // Hanya tampilkan tombol saat user benar-benar melakukan scroll manual
+        if (isManualScroll)
+        {
+            _isScrollNavActive = true;
+            UpdateScrollButtonsVisibility();
+            ScheduleHideScrollButtons();
+        }
+        else if (_isScrollNavActive || _isPointerInScrollNav)
+        {
+            UpdateScrollButtonsVisibility();
+        }
+    }
+
+    private void OnScrollNavPointerEntered(object? sender, PointerEventArgs e)
+    {
+        _isPointerInScrollNav = true;
+        _scrollNavHideVersion++;
+    }
+
+    private void OnScrollNavPointerExited(object? sender, PointerEventArgs e)
+    {
+        _isPointerInScrollNav = false;
+        ScheduleHideScrollButtons();
+    }
+
+    private void UpdateScrollButtonsVisibility()
+    {
+        if (_chatScrollViewer is not { } sv) return;
+        var (showUp, showDown) = ChatScrollVisibilityHelper.Compute(
+            sv.Offset.Y,
+            sv.Extent.Height,
+            sv.Viewport.Height,
+            _isScrollNavActive || _isPointerInScrollNav);
+
+        ApplyScrollButtonState(ScrollUpButton, showUp, -6);
+        ApplyScrollButtonState(ScrollDownButton, showDown, 6);
+    }
+
+    private static void ApplyScrollButtonState(Button button, bool show, double hiddenOffsetY)
+    {
+        button.Opacity = show ? 1.0 : 0.0;
+        button.IsHitTestVisible = show;
+        button.RenderTransform = TransformOperations.Parse(show ? "translateY(0px)" : $"translateY({hiddenOffsetY}px)");
+    }
+
+    private void ScheduleHideScrollButtons()
+    {
+        var version = ++_scrollNavHideVersion;
+        _ = ScheduleUiDelayAsync(1800, () =>
+        {
+            if (!_isPointerInScrollNav && version == _scrollNavHideVersion)
+            {
+                _isScrollNavActive = false;
+                ApplyScrollButtonState(ScrollUpButton, false, -6);
+                ApplyScrollButtonState(ScrollDownButton, false, 6);
+            }
+        });
+    }
+
+    private void OnModelFlyoutOpened(object? sender, EventArgs e)
+    {
+        if (Vm is null) return;
+        Vm.IsModelSearchOpen = !string.IsNullOrWhiteSpace(Vm.ModelSearchQuery);
+        Vm.ExpandAllModelGroups();
+        if (Vm.IsModelSearchOpen)
+        {
+            Dispatcher.UIThread.Post(() => ModelSearchBox.Focus());
+        }
+    }
+
+    private void OnModelFlyoutClosed(object? sender, EventArgs e)
+    {
+        _isPointerInUsageArea = false;
+        _isPointerInOrchestratorArea = false;
+        _isPointerInEffortArea = false;
+        UsageHoverPopup.IsOpen = false;
+        OrchestratorHoverPopup.IsOpen = false;
+        EffortHoverPopup.IsOpen = false;
+    }
+
+    private void OnModelSearchToggleClick(object? sender, RoutedEventArgs e)
+    {
+        if (Vm is null) return;
+        Vm.IsModelSearchOpen = !Vm.IsModelSearchOpen;
+        if (Vm.IsModelSearchOpen)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                ModelSearchBox.Focus();
+                ModelSearchBox.SelectAll();
+            });
+        }
+        else if (!string.IsNullOrWhiteSpace(Vm.ModelSearchQuery))
+        {
+            Vm.ModelSearchQuery = string.Empty;
+        }
+    }
+
+    private void OnModelItemSelectedClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: ModelListItemViewModel item } && Vm is not null)
+        {
+            Vm.SelectModelWithEffort(item.Model, item.ActiveEffort);
+            OrchestratorHoverPopup.IsOpen = false;
+            EffortHoverPopup.IsOpen = false;
+            UsageHoverPopup.IsOpen = false;
+            ModelSelectorButton.Flyout?.Hide();
+        }
+    }
+
+    private void OnModelRowPointerEntered(object? sender, PointerEventArgs e)
+    {
+        if (sender is Button { Tag: ModelListItemViewModel item } && Vm is not null)
+        {
+            _isPointerInUsageArea = false;
+            UsageHoverPopup.IsOpen = false;
+
+            if (item.IsOrchestratorGroup)
+            {
+                _isPointerInEffortArea = false;
+                EffortHoverPopup.IsOpen = false;
+
+                _isPointerInOrchestratorArea = true;
+                _orchestratorHoverCloseVersion++;
+                Vm.PrepareOrchestratorHover(item);
+                OrchestratorHoverPopup.PlacementTarget = (Control)sender;
+                OrchestratorHoverPopup.IsOpen = true;
+                return;
+            }
+
+            _isPointerInOrchestratorArea = false;
+            OrchestratorHoverPopup.IsOpen = false;
+
+            if (!item.HasMultipleEfforts)
+            {
+                _isPointerInEffortArea = false;
+                EffortHoverPopup.IsOpen = false;
+                return;
+            }
+
+            _isPointerInEffortArea = true;
+            _effortHoverCloseVersion++;
+            Vm.PrepareEffortHover(item);
+            EffortHoverPopup.PlacementTarget = (Control)sender;
+            EffortHoverPopup.IsOpen = true;
+        }
+    }
+
+    private void OnModelRowPointerExited(object? sender, PointerEventArgs e)
+    {
+        if (sender is Button { Tag: ModelListItemViewModel { IsOrchestratorGroup: true } })
+        {
+            ScheduleCloseOrchestratorPopup();
+        }
+        else
+        {
+            ScheduleCloseEffortPopup();
+        }
+    }
+
+    private void OnOrchestratorPopupPointerEntered(object? sender, PointerEventArgs e)
+    {
+        _isPointerInOrchestratorArea = true;
+        _orchestratorHoverCloseVersion++;
+    }
+
+    private void OnOrchestratorPopupPointerExited(object? sender, PointerEventArgs e)
+    {
+        ScheduleCloseOrchestratorPopup();
+    }
+
+    private void OnOrchestratorSubModelClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: ModelListItemViewModel subItem } && Vm is not null)
+        {
+            Vm.SelectModelWithEffort(subItem.Model, subItem.ActiveEffort);
+            _isPointerInOrchestratorArea = false;
+            _isPointerInEffortArea = false;
+            OrchestratorHoverPopup.IsOpen = false;
+            EffortHoverPopup.IsOpen = false;
+            UsageHoverPopup.IsOpen = false;
+            ModelSelectorButton.Flyout?.Hide();
+        }
+    }
+
+    private void OnOrchestratorSubModelPointerEntered(object? sender, PointerEventArgs e)
+    {
+        if (sender is Button { Tag: ModelListItemViewModel subItem } && Vm is not null)
+        {
+            _isPointerInOrchestratorArea = true;
+            _orchestratorHoverCloseVersion++;
+
+            if (!subItem.HasMultipleEfforts)
+            {
+                _isPointerInEffortArea = false;
+                EffortHoverPopup.IsOpen = false;
+                return;
+            }
+
+            _isPointerInEffortArea = true;
+            _effortHoverCloseVersion++;
+            Vm.PrepareEffortHover(subItem);
+            EffortHoverPopup.PlacementTarget = (Control)sender;
+            EffortHoverPopup.IsOpen = true;
+        }
+    }
+
+    private void OnOrchestratorSubModelPointerExited(object? sender, PointerEventArgs e)
+    {
+        ScheduleCloseEffortPopup();
+        ScheduleCloseOrchestratorPopup();
+    }
+
+    private void OnEffortPopupPointerEntered(object? sender, PointerEventArgs e)
+    {
+        _isPointerInEffortArea = true;
+        _effortHoverCloseVersion++;
+        if (OrchestratorHoverPopup.IsOpen)
+        {
+            _isPointerInOrchestratorArea = true;
+            _orchestratorHoverCloseVersion++;
+        }
+    }
+
+    private void OnEffortPopupPointerExited(object? sender, PointerEventArgs e)
+    {
+        ScheduleCloseEffortPopup();
+        if (OrchestratorHoverPopup.IsOpen)
+        {
+            ScheduleCloseOrchestratorPopup();
+        }
+    }
+
+    private void OnEffortOptionClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: EffortOptionViewModel option } && Vm?.HoveredModelForEffort is { } item)
+        {
+            Vm.SelectModelWithEffort(item.Model, option.Effort);
+            _isPointerInOrchestratorArea = false;
+            _isPointerInEffortArea = false;
+            OrchestratorHoverPopup.IsOpen = false;
+            EffortHoverPopup.IsOpen = false;
+            UsageHoverPopup.IsOpen = false;
+            ModelSelectorButton.Flyout?.Hide();
+        }
+    }
+
+    private void ScheduleCloseOrchestratorPopup()
+    {
+        _isPointerInOrchestratorArea = false;
+        var version = ++_orchestratorHoverCloseVersion;
+        _ = ScheduleUiDelayAsync(200, () =>
+        {
+            if (!_isPointerInOrchestratorArea && !_isPointerInEffortArea && version == _orchestratorHoverCloseVersion)
+            {
+                OrchestratorHoverPopup.IsOpen = false;
+            }
+        });
+    }
+
+    private void ScheduleCloseEffortPopup()
+    {
+        _isPointerInEffortArea = false;
+        var version = ++_effortHoverCloseVersion;
+        _ = ScheduleUiDelayAsync(180, () =>
+        {
+            if (!_isPointerInEffortArea && version == _effortHoverCloseVersion)
+            {
+                EffortHoverPopup.IsOpen = false;
+                if (!_isPointerInOrchestratorArea)
+                {
+                    OrchestratorHoverPopup.IsOpen = false;
+                }
+            }
+        });
+    }
+
+    private void OnOpenUsageFromModelFlyoutClick(object? sender, RoutedEventArgs e)
+    {
+        OrchestratorHoverPopup.IsOpen = false;
+        EffortHoverPopup.IsOpen = false;
+        UsageHoverPopup.IsOpen = false;
+        ModelSelectorButton.Flyout?.Hide();
+        Vm?.OpenSettingsCommand.Execute("Usage");
+    }
+
+    private void OnOpenProvidersFromModelFlyoutClick(object? sender, RoutedEventArgs e)
+    {
+        OrchestratorHoverPopup.IsOpen = false;
+        EffortHoverPopup.IsOpen = false;
+        UsageHoverPopup.IsOpen = false;
+        ModelSelectorButton.Flyout?.Hide();
+        Vm?.OpenSettingsCommand.Execute("Providers");
+    }
+
+    private void OnViewUsagePointerEntered(object? sender, PointerEventArgs e)
+    {
+        _isPointerInOrchestratorArea = false;
+        _isPointerInEffortArea = false;
+        OrchestratorHoverPopup.IsOpen = false;
+        EffortHoverPopup.IsOpen = false;
+        _isPointerInUsageArea = true;
+        _usageHoverCloseVersion++;
+        Vm?.OnHoverUsageTriggered();
+        UsageHoverPopup.IsOpen = true;
+    }
+
+    private void OnViewUsagePointerExited(object? sender, PointerEventArgs e)
+    {
+        ScheduleCloseUsagePopup();
+    }
+
+    private void OnUsagePopupPointerEntered(object? sender, PointerEventArgs e)
+    {
+        _isPointerInUsageArea = true;
+        _usageHoverCloseVersion++;
+    }
+
+    private void OnUsagePopupPointerExited(object? sender, PointerEventArgs e)
+    {
+        ScheduleCloseUsagePopup();
+    }
+
+    private void ScheduleCloseUsagePopup()
+    {
+        _isPointerInUsageArea = false;
+        var version = ++_usageHoverCloseVersion;
+        _ = ScheduleUiDelayAsync(180, () =>
+        {
+            if (!_isPointerInUsageArea && version == _usageHoverCloseVersion)
+            {
+                UsageHoverPopup.IsOpen = false;
+            }
+        });
+    }
+}

@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to **AgyDesk** will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [1.0.0] - 2026-12-22
+Initial portable Windows desktop workspace dedicated to Antigravity CLI (agy).
+
+### Added
+- **Dedicated Google Antigravity CLI (`agy acp`) Engine:** Native JSON-RPC 2.0 NDJSON client (`AgyAcpClient`) supporting streaming replies, reasoning (`thought_level`: `Standard`, `Low`, `Medium`, `High`, `Extra`, `Max`), execution modes (`default`, `accept-edits`, `auto`, `plan`), optional `--sandbox` and `--disable-telemetry` flags, `AGY_CLI_DISABLE_AUTO_UPDATE=1` control, tool activity timeline, inline tool approval cards, MCP stdio server forwarding, multimodal image attachments, friendly HTTP 429 Free Tier quota guidance, and per-turn workspace diff tracking.
+- **Portable `agy.exe` Manager (`Install`, `Update`, `Add PATH`):** Automatically detects `agy.exe` across custom path, portable `data/bin/agy.exe`, Windows default `%LOCALAPPDATA%\agy\bin\agy.exe`, and system `PATH`. Provides state-aware **Install** (portable `data/bin/`), **Update** (official Google manifest check + mandatory **SHA-512** checksum verification), and **Add PATH** (Windows User `PATH` registration) actions.
+- **Isolated Portable Authentication (Google Account & Gemini API Key):** Isolates `agy login` / `agy logout` / `agy login --status` / `agy usage` into `data/agy-home/.gemini/` using `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, `AGY_UNIFIED_LOGIN=0`, and `--gemini-dir` so sessions never collide with Antigravity App or Windows Credential Manager; also supports DPAPI-encrypted **Gemini API Key** authentication in isolated `data/agy-apikey-gemini/`.
+- **Conversation Rewind & Undo (`/rewind`, `/undo`, `Esc`×2):** Interactive Rewind modal accessible via slash commands, message action bar, or double-`Esc` when idle — restoring the selected turn's prompt and attachments to the composer and optionally rolling back multi-turn workspace file edits and newly created files safely within the workspace root.
+- **Live Model Quota Monitor (`AgyUsageService`):** Parses `agy usage --json` (with plain-text fallback) to surface remaining model group percentages and reset countdowns in both the Model Picker `View Usage` hover card and the Settings `Token Usage` tab.
+- **Antigravity Dark (OLED) Desktop Shell:** Native `.NET 10` + `Avalonia UI 12.2.1` + `CommunityToolkit.Mvvm` workspace with embedded `IoskeleyMono` typography, custom geometric `A` icon, Hugeicons SVGs, frameless titlebar, collapsible 3-level `Projects` tree, smooth 60 FPS streaming pacer, top-center in-app toast notifications, `AvaloniaEdit 12` + `TextMateSharp` code blocks, `DiffPlex` word-level side panel diffs, `SQLite FTS5` quick search (`Ctrl+K`), `Cronos` Automations scheduler, MCP plugin manager (with `ProcessStartInfo.ArgumentList` quoted-argument parsing), and native Windows toast notifications.
+- **100% Portable Single-File Distribution:** Self-contained `win-x64` executable (`AgyDesk.exe`) storing all application state in `data/` next to the binary, zero Registry writes, `asInvoker` manifest, cross-thread-safe named Mutex single-instance guard, `ForceSmoothAnimations` override, and GitHub Releases auto-updater with `.sha256` verification.
+
+### Security
+- Mandatory **SHA-512** verification against the official Google Antigravity CLI manifest before installing or updating `agy.exe`.
+- Mandatory **SHA-256** verification and strict repository/CDN host allowlisting before staging or applying `AgyDesk.exe` updates.
+- Scoped secret redaction (`SecretRedactor`) across live UI logs and daily log files, fail-closed SSH host-key verification (`known_hosts` / fingerprint), magic-byte validation for image attachments, safe `cmd.exe` batch quoting (`/d /v:off /c`), idempotent-only HTTP auto-retries, strict workspace root containment, and safe subprocess cancellation cleanup.

@@ -1,0 +1,163 @@
+using AgyDesk.Core.Security;
+using AgyDesk.Core.Storage;
+using AgyDesk.Core.SystemServices;
+using Xunit;
+
+namespace AgyDesk.Core.Tests;
+
+public sealed class SecurityAndStorageTests
+{
+    [Fact]
+    public void Dpapi_RoundTrip_EncryptsAndDecryptsSecret()
+    {
+        const string secret = "sk-test-secret-value-1234567890abcdef";
+        var encrypted = DpapiSecretStore.Encrypt(secret);
+
+        Assert.StartsWith(DpapiSecretStore.Prefix, encrypted);
+        Assert.NotEqual(secret, encrypted);
+        Assert.Equal(secret, DpapiSecretStore.Decrypt(encrypted));
+    }
+
+    [Fact]
+    public void Dpapi_Encrypt_IsIdempotentForAlreadyEncryptedValue()
+    {
+        var encrypted = DpapiSecretStore.Encrypt("ghp_1234567890abcdefghijklmnopqrstuvwx");
+        var twice = DpapiSecretStore.Encrypt(encrypted);
+        Assert.Equal(encrypted, twice);
+    }
+
+    [Theory]
+    [InlineData("", "")]
+    [InlineData("short", "*****")]
+    [InlineData("sk-1234567890abcdef", "sk-1...cdef")]
+    public void Dpapi_Mask_MasksAppropriately(string input, string expected)
+    {
+        Assert.Equal(expected, DpapiSecretStore.Mask(input));
+    }
+
+    [Theory]
+    [InlineData("Key is sk-1234567890abcdefghijklmnop")]
+    [InlineData("Anthropic sk-ant-api03-1234567890abcdefgh")]
+    [InlineData("OpenRouter sk-or-v1-1234567890abcdef123456")]
+    [InlineData("PAT ghp_1234567890abcdefghijklmnop")]
+    [InlineData("Fine github_pat_1234567890_abcdefghijklmnop")]
+    [InlineData("Gemini AIzaSyA1234567890abcdefghijklmnopqr")]
+    [InlineData("Authorization: Bearer supersecretvalue12345")]
+    public void SecretRedactor_RedactsKnownKeyFormats(string raw)
+    {
+        var redactor = new SecretRedactor();
+        var redacted = redactor.Redact(raw);
+        Assert.Contains(SecretRedactor.Replacement, redacted);
+    }
+
+    [Fact]
+    public void SecretRedactor_RedactsRegisteredCustomSecret()
+    {
+        var redactor = new SecretRedactor();
+        redactor.RegisterSecret("custom-internal-token-998877");
+        var output = redactor.Redact("Header token=custom-internal-token-998877 ok");
+        Assert.Equal("Header token=[REDACTED] ok", output);
+    }
+
+    [Fact]
+    public void PortablePaths_UsesSubfolderDataNextToBaseDirectory()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "kryon_paths_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var paths = new PortablePaths(temp);
+            paths.EnsureDirectories();
+
+            Assert.Equal(Path.Combine(temp, "data"), paths.DataDirectory);
+            Assert.True(Directory.Exists(paths.ConversationsDirectory));
+            Assert.True(Directory.Exists(paths.LogsDirectory));
+            Assert.True(Directory.Exists(paths.UpdatesDirectory));
+            Assert.EndsWith("safeid.json", paths.GetConversationFile("safe:id?"));
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void JsonFileStore_SaveAtomicAndLoad_RoundTrips()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "kryon_json_" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            var data = new AgyDesk.Core.Models.AppSettings { DisplayName = "Tester", MaxAgentSteps = 9 };
+            JsonFileStore.SaveAtomic(temp, data);
+            var loaded = JsonFileStore.LoadOrDefault(temp, () => new AgyDesk.Core.Models.AppSettings());
+            Assert.Equal("Tester", loaded.DisplayName);
+            Assert.Equal(9, loaded.MaxAgentSteps);
+        }
+        finally
+        {
+            if (File.Exists(temp)) File.Delete(temp);
+        }
+    }
+
+    [Fact]
+    public void WorkspaceStore_SeedsSingleAntigravityCliProviderWithAutoModel()
+    {
+        var temp = Path.Combine(Path.GetTempPath(), "agydesk_ws_" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var store = new WorkspaceStore(new PortablePaths(temp), new SecretRedactor());
+            var providers = store.LoadProviders();
+            Assert.Single(providers);
+            Assert.Equal(AgyDesk.Core.Models.ProviderKind.AntigravityCli, providers[0].Kind);
+            Assert.Equal("antigravity-cli", providers[0].Id);
+            Assert.Contains(providers[0].CachedModels, m => m.Id == "auto");
+        }
+        finally
+        {
+            if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("1.0.1", "1.0.0", 1)]
+    [InlineData("1.0.0", "1.0.0", 0)]
+    [InlineData("0.9.9", "1.0.0", -1)]
+    [InlineData("v2.1.0", "1.9.9", 1)]
+    public void GitHubUpdateService_CompareSemVer_ReturnsExpected(string a, string b, int expected)
+    {
+        Assert.Equal(expected, GitHubUpdateService.CompareSemVer(a, b));
+    }
+
+    [Fact]
+    public void GitHubUpdateService_ParseSha256_ExtractsHashTokenAndRejectsInvalidLength()
+    {
+        const string validHex = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789";
+        var hash = GitHubUpdateService.ParseSha256($"{validHex}  AgyDesk.exe\r\n");
+        Assert.Equal(validHex.ToLowerInvariant(), hash);
+
+        Assert.Equal(string.Empty, GitHubUpdateService.ParseSha256("abcdef0123456789  AgyDesk.exe"));
+        Assert.Equal(string.Empty, GitHubUpdateService.ParseSha256(new string('z', 64) + "  AgyDesk.exe"));
+    }
+
+    [Fact]
+    public void WindowStateService_ClampsOutOfScreenCoordinates()
+    {
+        var state = new AgyDesk.Core.Models.WindowState { X = 9000, Y = -500, Width = 1200, Height = 800 };
+        var clamped = WindowStateService.ClampToVirtualBounds(state, 0, 0, 1920, 1080);
+        Assert.Equal(720, clamped.X);
+        Assert.Equal(0, clamped.Y);
+    }
+
+    [Fact]
+    public void GitHubUpdateService_CurrentVersion_MatchesAssemblyVersionAndStripsMetadata()
+    {
+        Assert.Equal("1.0.0", GitHubUpdateService.CurrentVersion);
+        Assert.Equal("1.0.0", GitHubUpdateService.ExtractCleanVersion("v1.0.0+abc1234"));
+    }
+
+    [Fact]
+    public void AppSettings_DefaultsPreferredIdeCommandToZed()
+    {
+        var settings = new AgyDesk.Core.Models.AppSettings();
+        Assert.Equal("zed", settings.PreferredIdeCommand);
+    }
+}

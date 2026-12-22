@@ -1,0 +1,1206 @@
+using System.Diagnostics;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using CommunityToolkit.Mvvm.ComponentModel;
+using AgyDesk.Core.Agent;
+using AgyDesk.Core.Models;
+using AgyDesk.Core.Storage;
+
+namespace AgyDesk.App.ViewModels;
+
+public sealed partial class ToastItem : ObservableObject
+{
+    public string Id { get; } = Guid.NewGuid().ToString("N")[..8];
+    public string Message { get; set; } = string.Empty;
+    public string Kind { get; set; } = "info"; // info | success | warn | error
+
+    public string IconName => Kind switch
+    {
+        "success" => "check-circle",
+        "warn" => "alert",
+        "error" => "alert",
+        _ => "info"
+    };
+
+    public string AccentHex => Kind switch
+    {
+        "success" => "#34d399",
+        "warn" => "#fbbf24",
+        "error" => "#f87171",
+        _ => "#60a5fa"
+    };
+
+    public IBrush AccentBrush => SolidColorBrush.Parse(AccentHex);
+}
+
+// Helper bersama untuk badge warna tipe file (dipakai oleh daftar diff dan step timeline agent)
+internal static class FileBadgeHelper
+{
+    public static (string BadgeText, IBrush BadgeBrush, string FallbackIconName) Resolve(string fileName)
+    {
+        var ext = Path.GetExtension(fileName ?? string.Empty).ToLowerInvariant();
+        return ext switch
+        {
+            ".cs" => ("C#", SolidColorBrush.Parse("#34d399"), "file"),
+            ".ts" or ".tsx" => ("TS", SolidColorBrush.Parse("#60a5fa"), "file"),
+            ".js" or ".jsx" or ".mjs" or ".cjs" => ("JS", SolidColorBrush.Parse("#fbbf24"), "file"),
+            ".py" => ("PY", SolidColorBrush.Parse("#60a5fa"), "file"),
+            ".go" => ("GO", SolidColorBrush.Parse("#38bdf8"), "file"),
+            ".rs" => ("RS", SolidColorBrush.Parse("#fb923c"), "file"),
+            ".php" => ("PH", SolidColorBrush.Parse("#a78bfa"), "file"),
+            ".json" => ("{}", SolidColorBrush.Parse("#fbbf24"), "file"),
+            ".md" => ("MD", SolidColorBrush.Parse("#9a9aa6"), "file"),
+            ".axaml" or ".xaml" or ".xml" or ".html" or ".htm" => ("<>", SolidColorBrush.Parse("#a78bfa"), "file"),
+            ".css" or ".scss" or ".sass" => ("#", SolidColorBrush.Parse("#60a5fa"), "file"),
+            ".sql" => ("DB", SolidColorBrush.Parse("#f472b6"), "file"),
+            ".ps1" or ".sh" or ".bat" or ".cmd" => (">_", SolidColorBrush.Parse("#34d399"), "file"),
+            ".yml" or ".yaml" or ".toml" => ("YM", SolidColorBrush.Parse("#f87171"), "file"),
+            ".svg" or ".png" or ".jpg" or ".jpeg" or ".webp" or ".gif" or ".bmp" => (string.Empty, SolidColorBrush.Parse("#a78bfa"), "image"),
+            _ => (string.Empty, SolidColorBrush.Parse("#9a9aa6"), "file")
+        };
+    }
+}
+
+public sealed partial class AgentStepViewModel : ObservableObject
+{
+    public AgentStepItem Model { get; }
+
+    [ObservableProperty] private AgentStepKind _kind;
+    [ObservableProperty] private string _summary = string.Empty;
+    [ObservableProperty] private string _targetPath = string.Empty;
+    [ObservableProperty] private string _lineRange = string.Empty;
+    [ObservableProperty] private int _addedLines;
+    [ObservableProperty] private int _removedLines;
+    [ObservableProperty] private string _details = string.Empty;
+    [ObservableProperty] private AgentStepStatus _status;
+    [ObservableProperty] private long _durationMs;
+    [ObservableProperty] private bool _isExpanded;
+
+    public bool HasLineStats => AddedLines > 0 || RemovedLines > 0;
+    public string AddedText => AddedLines > 0 ? $"+{AddedLines}" : string.Empty;
+    public string RemovedText => RemovedLines > 0 ? $"-{RemovedLines}" : string.Empty;
+    public bool HasDetails => !string.IsNullOrWhiteSpace(Details);
+    public string IconName => Kind switch
+    {
+        AgentStepKind.Read => "file",
+        AgentStepKind.Edit => "file-edit",
+        AgentStepKind.Search => "search",
+        AgentStepKind.Command => "terminal",
+        AgentStepKind.Git => "git-branch",
+        AgentStepKind.Mcp => "plug",
+        _ => "sparkles"
+    };
+
+    public string StatusColorHex => Status switch
+    {
+        AgentStepStatus.Completed => "#34d399",
+        AgentStepStatus.Failed => "#f87171",
+        AgentStepStatus.Denied => "#fbbf24",
+        _ => "#60a5fa"
+    };
+
+    public IBrush StatusBrush => SolidColorBrush.Parse(StatusColorHex);
+    public string StatusLabel => Status switch
+    {
+        AgentStepStatus.Completed => "Done",
+        AgentStepStatus.Failed => "Failed",
+        AgentStepStatus.Denied => "Denied",
+        _ => "Running..."
+    };
+    public bool HasDuration => DurationMs > 0;
+    public string DurationLabel => DurationMs <= 0
+        ? string.Empty
+        : (DurationMs < 1000 ? $"{DurationMs}ms" : $"{DurationMs / 1000.0:0.#}s");
+    public string ExpandChevronIcon => IsExpanded ? "chevron-down" : "chevron-right";
+
+    // Properti tampilan file bergaya Antigravity ("Analyzed C# MarkdownView.cs #L1-85")
+    public bool HasFileDisplay => Kind is AgentStepKind.Read or AgentStepKind.Edit && !string.IsNullOrWhiteSpace(DisplayFileName);
+    public string ActionVerb => Kind == AgentStepKind.Edit
+        ? (Summary.StartsWith("Created", StringComparison.OrdinalIgnoreCase) ? "Created"
+            : Summary.StartsWith("Deleted", StringComparison.OrdinalIgnoreCase) ? "Deleted" : "Edited")
+        : (Status == AgentStepStatus.Running ? "Viewing" : "Analyzed");
+    public string DisplayFileName
+    {
+        get
+        {
+            if (Kind is not (AgentStepKind.Read or AgentStepKind.Edit)) return string.Empty;
+
+            var fromTarget = AgentActivityFormatter.ExtractSafeFileName(TargetPath);
+            if (!string.IsNullOrWhiteSpace(fromTarget) && fromTarget.Contains('.'))
+            {
+                return fromTarget;
+            }
+
+            var fromTitle = AgentActivityFormatter.ExtractSafeFileName(AgentActivityFormatter.ExtractPathFromTitle(Summary));
+            if (!string.IsNullOrWhiteSpace(fromTitle) && fromTitle.Contains('.'))
+            {
+                return fromTitle;
+            }
+
+            var parts = (Summary ?? string.Empty).Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 2)
+            {
+                var fromSummary = AgentActivityFormatter.ExtractSafeFileName(parts[^1]);
+                if (!string.IsNullOrWhiteSpace(fromSummary) && fromSummary.Contains('.'))
+                {
+                    return fromSummary;
+                }
+            }
+            return string.Empty;
+        }
+    }
+    public string FileBadgeText => FileBadgeHelper.Resolve(DisplayFileName).BadgeText;
+    public IBrush FileBadgeBrush => FileBadgeHelper.Resolve(DisplayFileName).BadgeBrush;
+    public bool HasFileBadgeText => !string.IsNullOrEmpty(FileBadgeText);
+    public string FileFallbackIconName => FileBadgeHelper.Resolve(DisplayFileName).FallbackIconName;
+
+    partial void OnIsExpandedChanged(bool value) => OnPropertyChanged(nameof(ExpandChevronIcon));
+
+    public AgentStepViewModel(AgentStepItem model)
+    {
+        Model = model;
+        Sync();
+    }
+
+    public void Sync()
+    {
+        Kind = Model.Kind;
+        Summary = Model.Summary;
+        TargetPath = Model.TargetPath;
+        LineRange = Model.LineRange;
+        AddedLines = Model.AddedLines;
+        RemovedLines = Model.RemovedLines;
+        Details = Model.Details;
+        Status = Model.Status;
+        DurationMs = Model.DurationMs;
+        OnPropertyChanged(nameof(HasLineStats));
+        OnPropertyChanged(nameof(AddedText));
+        OnPropertyChanged(nameof(RemovedText));
+        OnPropertyChanged(nameof(HasDetails));
+        OnPropertyChanged(nameof(IconName));
+        OnPropertyChanged(nameof(StatusColorHex));
+        OnPropertyChanged(nameof(StatusBrush));
+        OnPropertyChanged(nameof(StatusLabel));
+        OnPropertyChanged(nameof(HasDuration));
+        OnPropertyChanged(nameof(DurationLabel));
+        OnPropertyChanged(nameof(ExpandChevronIcon));
+        OnPropertyChanged(nameof(HasFileDisplay));
+        OnPropertyChanged(nameof(ActionVerb));
+        OnPropertyChanged(nameof(DisplayFileName));
+        OnPropertyChanged(nameof(FileBadgeText));
+        OnPropertyChanged(nameof(FileBadgeBrush));
+        OnPropertyChanged(nameof(HasFileBadgeText));
+        OnPropertyChanged(nameof(FileFallbackIconName));
+    }
+}
+
+public sealed class DiffLineViewModel
+{
+    public string Prefix { get; set; } = string.Empty;
+    public string Text { get; set; } = string.Empty;
+    public string BackgroundHex { get; set; } = "Transparent";
+    public string ForegroundHex { get; set; } = "#d4d4d8";
+    public string EmphasisBackgroundHex { get; set; } = "Transparent";
+    public List<DiffSpan> Spans { get; set; } = [];
+    public List<AgyDesk.App.Controls.HighlightToken>? SyntaxTokens { get; set; }
+    public IBrush BackgroundBrush => BackgroundHex == "Transparent" ? Brushes.Transparent : SolidColorBrush.Parse(BackgroundHex);
+    public IBrush ForegroundBrush => SolidColorBrush.Parse(ForegroundHex);
+}
+
+// Segmen kronologis dalam satu balasan AI (narasi teks atau blok langkah kerja/tool yang bisa dilipat)
+public sealed partial class AssistantSegmentViewModel : ObservableObject
+{
+    public AssistantSegment Model { get; }
+
+    public bool IsText => Model.Kind == AssistantSegmentKind.Text;
+    public bool IsActivity => Model.Kind == AssistantSegmentKind.Activity;
+
+    [ObservableProperty] private string _text = string.Empty;
+    [ObservableProperty] private string _reasoning = string.Empty;
+    [ObservableProperty] private bool _isExpanded;
+    [ObservableProperty] private bool _isReasoningExpanded;
+    [ObservableProperty] private bool _isWorking;
+    [ObservableProperty] private bool _isStreaming;
+    [ObservableProperty] private double _durationSeconds;
+    [ObservableProperty] private string _liveActionText = "Working...";
+
+    public System.Collections.ObjectModel.ObservableCollection<AgentStepViewModel> Steps { get; } = [];
+    internal Stopwatch? ActivityStopwatch { get; set; }
+
+    public bool HasSteps => Steps.Count > 0;
+    public bool HasReasoning => !string.IsNullOrWhiteSpace(Reasoning);
+    public string ExpandChevronIcon => IsExpanded ? "chevron-down" : "chevron-right";
+    public string ReasoningChevronIcon => IsReasoningExpanded ? "chevron-down" : "chevron-right";
+
+    public string HeaderText
+    {
+        get
+        {
+            if (IsWorking)
+            {
+                return DurationSeconds >= 1
+                    ? $"{LiveActionText} ({AgentActivityFormatter.FormatDuration(DurationSeconds)})"
+                    : LiveActionText;
+            }
+
+            var durText = AgentActivityFormatter.FormatDuration(DurationSeconds);
+            if (Steps.Count > 0)
+            {
+                return $"Worked for {durText} · {Steps.Count} {(Steps.Count == 1 ? "step" : "steps")}";
+            }
+            if (HasReasoning)
+            {
+                return $"Thought for {durText}";
+            }
+            return $"Worked for {durText}";
+        }
+    }
+
+    partial void OnIsExpandedChanged(bool value) => OnPropertyChanged(nameof(ExpandChevronIcon));
+    partial void OnIsReasoningExpandedChanged(bool value) => OnPropertyChanged(nameof(ReasoningChevronIcon));
+    partial void OnIsWorkingChanged(bool value) => OnPropertyChanged(nameof(HeaderText));
+    partial void OnDurationSecondsChanged(double value) => OnPropertyChanged(nameof(HeaderText));
+    partial void OnLiveActionTextChanged(string value) => OnPropertyChanged(nameof(HeaderText));
+    partial void OnReasoningChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasReasoning));
+        OnPropertyChanged(nameof(HeaderText));
+    }
+
+    public AssistantSegmentViewModel(AssistantSegment model)
+    {
+        Model = model;
+        Text = model.Text;
+        Reasoning = model.Reasoning;
+        DurationSeconds = model.DurationSeconds;
+        foreach (var s in model.Steps)
+        {
+            Steps.Add(new AgentStepViewModel(s));
+        }
+    }
+
+    public void NotifyStepsChanged()
+    {
+        OnPropertyChanged(nameof(HasSteps));
+        OnPropertyChanged(nameof(HeaderText));
+    }
+
+    public void SyncToModel()
+    {
+        Model.Text = Text;
+        Model.Reasoning = Reasoning;
+        Model.DurationSeconds = DurationSeconds;
+        Model.Steps = Steps.Select(s => s.Model).ToList();
+    }
+}
+
+// Wrapper UI untuk lampiran konteks (file teks, folder, diff, atau gambar dengan thumbnail aman tanpa file lock)
+public sealed partial class AttachmentViewModel : ObservableObject, IDisposable
+{
+    public ContextAttachment Model { get; }
+    public string FullPath { get; }
+    public bool IsImage => Model.Kind == AttachmentKind.Image;
+    public bool IsNotImage => !IsImage;
+    public string Label => Model.Label;
+
+    public string MetadataText
+    {
+        get
+        {
+            if (IsImage)
+            {
+                var parts = new List<string>();
+                if (Model.ImageWidth > 0 && Model.ImageHeight > 0)
+                {
+                    parts.Add($"{Model.ImageWidth}x{Model.ImageHeight}");
+                }
+                if (Model.FileSizeBytes > 0)
+                {
+                    parts.Add(ImageAttachmentHelper.FormatFileSize(Model.FileSizeBytes));
+                }
+                return parts.Count > 0 ? string.Join(" · ", parts) : "Image";
+            }
+
+            return Model.Kind.ToString();
+        }
+    }
+
+    public string TooltipText => IsImage ? $"{Label} ({MetadataText}) — Click to preview" : Label;
+
+    private Bitmap? _thumbnail;
+    private bool _thumbnailAttempted;
+
+    public Bitmap? Thumbnail
+    {
+        get
+        {
+            if (!IsImage) return null;
+            if (!_thumbnailAttempted)
+            {
+                _thumbnailAttempted = true;
+                _thumbnail = LoadThumbnail(FullPath, 320);
+            }
+            return _thumbnail;
+        }
+    }
+
+    public AttachmentViewModel(ContextAttachment model, string? dataDirectory = null)
+    {
+        Model = model;
+        FullPath = model.Kind == AttachmentKind.Image
+            ? ImageAttachmentHelper.ResolveAttachmentPath(model.Path, dataDirectory)
+            : model.Path;
+    }
+
+    private static Bitmap? LoadThumbnail(string path, int decodeWidth)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        try
+        {
+            var bytes = File.ReadAllBytes(path);
+            using var ms = new MemoryStream(bytes);
+            return Bitmap.DecodeToWidth(ms, decodeWidth);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void Dispose()
+    {
+        _thumbnail?.Dispose();
+        _thumbnail = null;
+    }
+}
+
+// Representasi satu baris file yang diubah dalam kartu ringkasan diff yang dapat dilipat
+public sealed partial class FileDiffItemViewModel : ObservableObject
+{
+    public FileDiffRecord Record { get; }
+    public string FileName { get; }
+    public string DirectoryPath { get; }
+    public bool HasDirectoryPath => !string.IsNullOrWhiteSpace(DirectoryPath);
+    public string AddedText => $"+{Record.AddedLines}";
+    public string RemovedText => $"-{Record.RemovedLines}";
+    public string BadgeText { get; }
+    public IBrush BadgeBrush { get; }
+    public bool HasBadgeText => !string.IsNullOrEmpty(BadgeText);
+    public string FallbackIconName { get; }
+
+    public FileDiffItemViewModel(FileDiffRecord record)
+    {
+        Record = record;
+        var norm = (record.RelativePath ?? string.Empty).Replace('\\', '/');
+        FileName = Path.GetFileName(norm);
+        var dir = Path.GetDirectoryName(norm)?.Replace('\\', '/') ?? string.Empty;
+        DirectoryPath = string.IsNullOrWhiteSpace(dir) ? string.Empty : dir;
+
+        (BadgeText, BadgeBrush, FallbackIconName) = FileBadgeHelper.Resolve(FileName);
+    }
+}
+
+public sealed partial class ChatMessageViewModel : ObservableObject, IDisposable
+{
+    public ChatMessage Model { get; }
+
+    public bool IsUser => Model.Role == "user";
+    public bool IsAssistant => Model.Role == "assistant";
+
+    [ObservableProperty] private string _content = string.Empty;
+    [ObservableProperty] private string _reasoningContent = string.Empty;
+    [ObservableProperty] private double _durationSeconds;
+    [ObservableProperty] private bool _isStreaming;
+    [ObservableProperty] private bool _isTimelineExpanded;
+    [ObservableProperty] private bool _isReasoningExpanded;
+    [ObservableProperty] private bool _isDiffListExpanded;
+    [ObservableProperty] private string _modelDisplay = string.Empty;
+    [ObservableProperty] private string _providerName = string.Empty;
+    [ObservableProperty] private MessageFeedback _feedback;
+    [ObservableProperty] private string _usageText = string.Empty;
+
+    public IBrush FeedbackUpBrush => Feedback == MessageFeedback.Up
+        ? SolidColorBrush.Parse("#34d399")
+        : SolidColorBrush.Parse("#71717a");
+
+    public IBrush FeedbackDownBrush => Feedback == MessageFeedback.Down
+        ? SolidColorBrush.Parse("#f87171")
+        : SolidColorBrush.Parse("#71717a");
+
+    partial void OnFeedbackChanged(MessageFeedback value)
+    {
+        OnPropertyChanged(nameof(FeedbackUpBrush));
+        OnPropertyChanged(nameof(FeedbackDownBrush));
+    }
+
+    public string TimelineChevronIcon => IsTimelineExpanded ? "chevron-down" : "chevron-right";
+    public string ReasoningChevronIcon => IsReasoningExpanded ? "chevron-down" : "chevron-right";
+    public string DiffListChevronIcon => IsDiffListExpanded ? "chevron-down" : "chevron-right";
+
+    partial void OnIsTimelineExpandedChanged(bool value) => OnPropertyChanged(nameof(TimelineChevronIcon));
+    partial void OnIsReasoningExpandedChanged(bool value) => OnPropertyChanged(nameof(ReasoningChevronIcon));
+    partial void OnIsDiffListExpandedChanged(bool value) => OnPropertyChanged(nameof(DiffListChevronIcon));
+
+    public System.Collections.ObjectModel.ObservableCollection<AssistantSegmentViewModel> Segments { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<AgentStepViewModel> Steps { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<FileDiffRecord> FileDiffs { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<FileDiffItemViewModel> DiffItems { get; } = [];
+    public System.Collections.ObjectModel.ObservableCollection<AttachmentViewModel> Attachments { get; } = [];
+
+    public bool HasSteps => Steps.Count > 0;
+    public bool HasContent => !string.IsNullOrWhiteSpace(Content);
+    public bool HasReasoning => !string.IsNullOrWhiteSpace(ReasoningContent);
+    public bool HasDiffs => FileDiffs.Count > 0;
+    public bool HasAttachments => Attachments.Count > 0;
+    public bool HasUsage => !string.IsNullOrWhiteSpace(UsageText);
+    public bool ShowWorkedHeader => IsAssistant && (IsStreaming || DurationSeconds > 0 || HasSteps);
+    public bool ShowThinkingPlaceholder => IsAssistant && IsStreaming && Segments.Count == 0;
+    public bool IsStreamingAndHasContent => IsAssistant && IsStreaming && Segments.Count > 0 && Segments[^1].IsText && !string.IsNullOrWhiteSpace(Segments[^1].Text);
+    public string LiveStatusSummary
+    {
+        get
+        {
+            var active = Segments.LastOrDefault(s => s.IsActivity && s.IsWorking);
+            return active is not null ? active.LiveActionText : "Thinking...";
+        }
+    }
+    public string StreamingStatusText =>
+        DurationSeconds >= 1 ? $"{LiveStatusSummary} ({AgentActivityFormatter.FormatDuration(DurationSeconds)})" : LiveStatusSummary;
+
+    public string WorkedHeaderText => IsStreaming
+        ? (DurationSeconds >= 1 ? $"Working... ({AgentActivityFormatter.FormatDuration(DurationSeconds)})" : "Working...")
+        : $"Worked for {AgentActivityFormatter.FormatDuration(DurationSeconds)}";
+
+    partial void OnContentChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasContent));
+        OnPropertyChanged(nameof(ShowThinkingPlaceholder));
+        OnPropertyChanged(nameof(IsStreamingAndHasContent));
+        OnPropertyChanged(nameof(StreamingStatusText));
+    }
+
+    partial void OnReasoningContentChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasReasoning));
+        OnPropertyChanged(nameof(StreamingStatusText));
+    }
+
+    partial void OnIsStreamingChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ShowWorkedHeader));
+        OnPropertyChanged(nameof(WorkedHeaderText));
+        OnPropertyChanged(nameof(ShowThinkingPlaceholder));
+        OnPropertyChanged(nameof(IsStreamingAndHasContent));
+        OnPropertyChanged(nameof(StreamingStatusText));
+    }
+
+    partial void OnDurationSecondsChanged(double value)
+    {
+        OnPropertyChanged(nameof(ShowWorkedHeader));
+        OnPropertyChanged(nameof(WorkedHeaderText));
+        OnPropertyChanged(nameof(StreamingStatusText));
+    }
+
+    public string DiffSummaryText
+    {
+        get
+        {
+            var files = FileDiffs.Select(d => d.RelativePath).Distinct().Count();
+            var added = FileDiffs.Sum(d => d.AddedLines);
+            var removed = FileDiffs.Sum(d => d.RemovedLines);
+            return $"{files} file{(files == 1 ? "" : "s")} changed +{added} -{removed}";
+        }
+    }
+
+    public int DiffAddedTotal => FileDiffs.Sum(d => d.AddedLines);
+    public int DiffRemovedTotal => FileDiffs.Sum(d => d.RemovedLines);
+    public string DiffFilesCountText => $"{FileDiffs.Count} file{(FileDiffs.Count == 1 ? "" : "s")} changed";
+    public string DiffAddedTotalText => $"+{DiffAddedTotal}";
+    public string DiffRemovedTotalText => $"-{DiffRemovedTotal}";
+
+    public void UpsertFileDiff(FileDiffRecord diff)
+    {
+        var normalized = (diff.RelativePath ?? string.Empty).Replace('\\', '/');
+        diff.RelativePath = normalized;
+
+        var existingIdx = -1;
+        for (var i = 0; i < FileDiffs.Count; i++)
+        {
+            if (FileDiffs[i].RelativePath.Equals(normalized, StringComparison.OrdinalIgnoreCase))
+            {
+                existingIdx = i;
+                break;
+            }
+        }
+
+        var vm = new FileDiffItemViewModel(diff);
+        if (existingIdx >= 0)
+        {
+            FileDiffs[existingIdx] = diff;
+            DiffItems[existingIdx] = vm;
+        }
+        else
+        {
+            FileDiffs.Add(diff);
+            DiffItems.Add(vm);
+        }
+
+        RefreshComputed();
+    }
+
+    public string RelativeTimeText
+    {
+        get
+        {
+            var diff = DateTimeOffset.Now - Model.Timestamp;
+            if (diff.TotalMinutes < 1) return "just now";
+            if (diff.TotalHours < 1) return $"{(int)diff.TotalMinutes}m ago";
+            if (diff.TotalDays < 1) return $"{(int)diff.TotalHours}h ago";
+            return Model.Timestamp.ToString("MMM d");
+        }
+    }
+
+    public ChatMessageViewModel(ChatMessage model, string? dataDirectory = null)
+    {
+        Model = model;
+        Content = model.Content;
+        ReasoningContent = model.ReasoningContent;
+        DurationSeconds = model.DurationSeconds;
+        ModelDisplay = model.ModelDisplay;
+        ProviderName = model.ProviderName;
+        Feedback = model.Feedback;
+        if (model.Usage is not null && model.Usage.TotalTokens > 0)
+        {
+            UsageText = $"{model.Usage.TotalTokens:N0} tok" +
+                        (model.Usage.EstimatedCostUsd > 0 ? $" · ${model.Usage.EstimatedCostUsd:0.0000}" : string.Empty);
+        }
+
+        foreach (var s in model.Steps)
+        {
+            Steps.Add(new AgentStepViewModel(s));
+        }
+        foreach (var d in model.FileDiffs)
+        {
+            UpsertFileDiff(d);
+        }
+        foreach (var a in model.Attachments)
+        {
+            Attachments.Add(new AttachmentViewModel(a, dataDirectory));
+        }
+
+        if (IsAssistant)
+        {
+            if (model.Segments.Count > 0)
+            {
+                foreach (var seg in model.Segments)
+                {
+                    Segments.Add(new AssistantSegmentViewModel(seg) { IsExpanded = false, IsWorking = false });
+                }
+            }
+            else
+            {
+                // Kompatibilitas mundur untuk riwayat chat lama yang belum punya Segments
+                if (model.Steps.Count > 0 || !string.IsNullOrWhiteSpace(model.ReasoningContent))
+                {
+                    Segments.Add(new AssistantSegmentViewModel(new AssistantSegment
+                    {
+                        Kind = AssistantSegmentKind.Activity,
+                        Reasoning = model.ReasoningContent,
+                        Steps = [.. model.Steps],
+                        DurationSeconds = model.DurationSeconds
+                    })
+                    {
+                        IsExpanded = false,
+                        IsWorking = false
+                    });
+                }
+
+                if (!string.IsNullOrWhiteSpace(model.Content))
+                {
+                    Segments.Add(new AssistantSegmentViewModel(new AssistantSegment
+                    {
+                        Kind = AssistantSegmentKind.Text,
+                        Text = model.Content
+                    }));
+                }
+            }
+        }
+    }
+
+    public void AppendStreamingText(string delta)
+    {
+        if (string.IsNullOrEmpty(delta)) return;
+
+        if (Segments.Count == 0 || !Segments[^1].IsText)
+        {
+            FinalizeActiveActivitySegment();
+            Segments.Add(new AssistantSegmentViewModel(new AssistantSegment
+            {
+                Kind = AssistantSegmentKind.Text
+            })
+            {
+                IsStreaming = true
+            });
+        }
+
+        var textSeg = Segments[^1];
+        textSeg.IsStreaming = true;
+        textSeg.Text += delta;
+        textSeg.Model.Text = textSeg.Text;
+        Content = string.Join("\n\n", Segments.Where(s => s.IsText && !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text.Trim()));
+        OnPropertyChanged(nameof(ShowThinkingPlaceholder));
+        OnPropertyChanged(nameof(IsStreamingAndHasContent));
+        OnPropertyChanged(nameof(StreamingStatusText));
+    }
+
+    public void AppendStreamingReasoning(string delta)
+    {
+        if (string.IsNullOrEmpty(delta)) return;
+
+        var seg = EnsureActiveActivitySegment("Thinking...");
+        seg.Reasoning += delta;
+        seg.Model.Reasoning = seg.Reasoning;
+        if (seg.Steps.Count == 0)
+        {
+            seg.LiveActionText = "Thinking...";
+        }
+
+        ReasoningContent += delta;
+        OnPropertyChanged(nameof(ShowThinkingPlaceholder));
+        OnPropertyChanged(nameof(IsStreamingAndHasContent));
+        OnPropertyChanged(nameof(StreamingStatusText));
+    }
+
+    public void UpsertStreamingStep(AgentStepItem step)
+    {
+        for (var i = Segments.Count - 1; i >= 0; i--)
+        {
+            var existingSeg = Segments[i];
+            if (!existingSeg.IsActivity) continue;
+            var match = existingSeg.Steps.FirstOrDefault(s => s.Model.Id == step.Id);
+            if (match is not null)
+            {
+                match.Sync();
+                if (step.Status == AgentStepStatus.Running || match == existingSeg.Steps.LastOrDefault())
+                {
+                    existingSeg.LiveActionText = AgentActivityFormatter.FormatLiveAction(step, existingSeg.HasReasoning);
+                }
+                existingSeg.NotifyStepsChanged();
+                OnPropertyChanged(nameof(LiveStatusSummary));
+                OnPropertyChanged(nameof(StreamingStatusText));
+                return;
+            }
+        }
+
+        var seg = EnsureActiveActivitySegment(AgentActivityFormatter.FormatLiveAction(step, false));
+        seg.Steps.Add(new AgentStepViewModel(step));
+        seg.LiveActionText = AgentActivityFormatter.FormatLiveAction(step, seg.HasReasoning);
+        seg.NotifyStepsChanged();
+
+        var existingGlobal = Steps.FirstOrDefault(s => s.Model.Id == step.Id);
+        if (existingGlobal is null)
+        {
+            Steps.Add(new AgentStepViewModel(step));
+        }
+
+        RefreshComputed();
+    }
+
+    public void TickStreamingDuration(double totalElapsedSeconds)
+    {
+        DurationSeconds = Math.Floor(totalElapsedSeconds);
+        if (Segments.LastOrDefault() is { IsActivity: true, IsWorking: true } activeSeg && activeSeg.ActivityStopwatch is { } sw)
+        {
+            activeSeg.DurationSeconds = Math.Floor(sw.Elapsed.TotalSeconds);
+        }
+    }
+
+    public void FinishStreaming(ChatMessage targetModel)
+    {
+        foreach (var seg in Segments)
+        {
+            seg.IsStreaming = false;
+            if (seg.IsWorking)
+            {
+                if (seg.ActivityStopwatch is { } sw)
+                {
+                    sw.Stop();
+                    seg.DurationSeconds = Math.Round(Math.Max(0.1, sw.Elapsed.TotalSeconds), 1);
+                }
+                seg.IsWorking = false;
+            }
+            seg.SyncToModel();
+        }
+
+        if (Segments.Count == 0 && !string.IsNullOrWhiteSpace(targetModel.Content))
+        {
+            Segments.Add(new AssistantSegmentViewModel(new AssistantSegment
+            {
+                Kind = AssistantSegmentKind.Text,
+                Text = targetModel.Content
+            }));
+        }
+
+        targetModel.Segments = Segments.Select(s => s.Model).ToList();
+        var joinedText = string.Join("\n\n", Segments.Where(s => s.IsText && !string.IsNullOrWhiteSpace(s.Text)).Select(s => s.Text.Trim()));
+        if (!string.IsNullOrWhiteSpace(joinedText))
+        {
+            targetModel.Content = joinedText;
+            Content = joinedText;
+        }
+        else
+        {
+            Content = targetModel.Content;
+        }
+
+        IsStreaming = false;
+        RefreshComputed();
+    }
+
+    private AssistantSegmentViewModel EnsureActiveActivitySegment(string initialAction)
+    {
+        // Tandai segmen teks sebelumnya selesai streaming agar syntax highlighting async segera berjalan
+        foreach (var s in Segments)
+        {
+            if (s.IsText && s.IsStreaming)
+            {
+                s.IsStreaming = false;
+            }
+        }
+
+        if (Segments.LastOrDefault() is { IsActivity: true } lastAct)
+        {
+            if (!lastAct.IsWorking)
+            {
+                lastAct.IsWorking = true;
+                lastAct.ActivityStopwatch = Stopwatch.StartNew();
+            }
+            return lastAct;
+        }
+
+        var seg = new AssistantSegmentViewModel(new AssistantSegment
+        {
+            Kind = AssistantSegmentKind.Activity
+        })
+        {
+            IsExpanded = false,
+            IsWorking = true,
+            LiveActionText = initialAction,
+            ActivityStopwatch = Stopwatch.StartNew()
+        };
+        Segments.Add(seg);
+        return seg;
+    }
+
+    private void FinalizeActiveActivitySegment()
+    {
+        if (Segments.LastOrDefault() is { IsActivity: true, IsWorking: true } activeSeg)
+        {
+            if (activeSeg.ActivityStopwatch is { } sw)
+            {
+                sw.Stop();
+                activeSeg.DurationSeconds = Math.Round(Math.Max(0.1, sw.Elapsed.TotalSeconds), 1);
+            }
+            activeSeg.IsWorking = false;
+            activeSeg.SyncToModel();
+        }
+    }
+
+    public void RefreshComputed()
+    {
+        OnPropertyChanged(nameof(HasSteps));
+        OnPropertyChanged(nameof(HasReasoning));
+        OnPropertyChanged(nameof(HasDiffs));
+        OnPropertyChanged(nameof(HasAttachments));
+        OnPropertyChanged(nameof(HasUsage));
+        OnPropertyChanged(nameof(ShowWorkedHeader));
+        OnPropertyChanged(nameof(WorkedHeaderText));
+        OnPropertyChanged(nameof(ShowThinkingPlaceholder));
+        OnPropertyChanged(nameof(IsStreamingAndHasContent));
+        OnPropertyChanged(nameof(StreamingStatusText));
+        OnPropertyChanged(nameof(DiffSummaryText));
+        OnPropertyChanged(nameof(DiffAddedTotal));
+        OnPropertyChanged(nameof(DiffRemovedTotal));
+        OnPropertyChanged(nameof(DiffFilesCountText));
+        OnPropertyChanged(nameof(DiffAddedTotalText));
+        OnPropertyChanged(nameof(DiffRemovedTotalText));
+    }
+
+    public void Dispose()
+    {
+        foreach (var att in Attachments)
+        {
+            att.Dispose();
+        }
+        Attachments.Clear();
+    }
+}
+
+public sealed partial class ConversationListItemViewModel : ObservableObject
+{
+    public ConversationRecord Record { get; }
+
+    [ObservableProperty] private string _title = string.Empty;
+    [ObservableProperty] private string _relativeTime = string.Empty;
+    [ObservableProperty] private bool _isActive;
+    [ObservableProperty] private bool _isPinned;
+
+    public string Id => Record.Id;
+    public string? ProjectId => Record.ProjectId;
+    public IBrush PinIconBrush => SolidColorBrush.Parse(IsPinned ? "#60a5fa" : "#666672");
+    public string PinTooltip => IsPinned ? "Unpin conversation" : "Pin conversation";
+    public string PinMenuHeader => IsPinned ? "Unpin Conversation" : "Pin Conversation";
+
+    partial void OnIsPinnedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(PinIconBrush));
+        OnPropertyChanged(nameof(PinTooltip));
+        OnPropertyChanged(nameof(PinMenuHeader));
+    }
+
+    public ConversationListItemViewModel(ConversationRecord record)
+    {
+        Record = record;
+        Refresh();
+    }
+
+    public void Refresh()
+    {
+        Title = string.IsNullOrWhiteSpace(Record.Title) ? "New Conversation" : Record.Title;
+        IsPinned = Record.IsPinned;
+        var span = DateTimeOffset.UtcNow - Record.UpdatedAt;
+        RelativeTime = span.TotalMinutes < 1 ? "now"
+            : span.TotalHours < 1 ? $"{(int)span.TotalMinutes}m"
+            : span.TotalDays < 1 ? $"{(int)span.TotalHours}h"
+            : $"{(int)span.TotalDays}d";
+    }
+}
+
+public sealed partial class ProjectGroupViewModel : ObservableObject
+{
+    public ProjectItem Project { get; }
+
+    [ObservableProperty] private bool _isExpanded;
+    [ObservableProperty] private bool _isPinned;
+    public System.Collections.ObjectModel.ObservableCollection<ConversationListItemViewModel> Conversations { get; } = [];
+
+    public string Subtitle => Project.HostMode == HostMode.Ssh ? "SSH" : "This computer";
+    public string DisplayHeader => Project.Name;
+    public string ExpandChevronIcon => IsExpanded ? "chevron-down" : "chevron-right";
+    public IBrush PinIconBrush => SolidColorBrush.Parse(IsPinned ? "#60a5fa" : "#666672");
+    public string PinTooltip => IsPinned ? "Unpin project" : "Pin project";
+    public string PinMenuHeader => IsPinned ? "Unpin Project" : "Pin Project";
+
+    partial void OnIsExpandedChanged(bool value) => OnPropertyChanged(nameof(ExpandChevronIcon));
+
+    partial void OnIsPinnedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(PinIconBrush));
+        OnPropertyChanged(nameof(PinTooltip));
+        OnPropertyChanged(nameof(PinMenuHeader));
+    }
+
+    public ProjectGroupViewModel(ProjectItem project)
+    {
+        Project = project;
+        IsPinned = project.IsPinned;
+    }
+}
+
+public sealed partial class ProviderEditorViewModel : ObservableObject
+{
+    private readonly Action<ProviderEditorViewModel>? _onEnabledToggled;
+    private readonly bool _isInitialized;
+
+    public ProviderConfig Config { get; }
+
+    [ObservableProperty] private string _name = string.Empty;
+    [ObservableProperty] private ProviderKind _kind;
+    [ObservableProperty] private string _baseUrl = string.Empty;
+    [ObservableProperty] private string _apiKeyInput = string.Empty;
+    [ObservableProperty] private string _organizationId = string.Empty;
+    [ObservableProperty] private string _defaultModel = string.Empty;
+    [ObservableProperty] private bool _enabled;
+    [ObservableProperty] private string _statusText = string.Empty;
+    [ObservableProperty] private string _statusColorHex = "#9a9aa6";
+    [ObservableProperty] private bool _isBusy;
+
+    public IBrush StatusBrush => SolidColorBrush.Parse(string.IsNullOrWhiteSpace(StatusColorHex) ? "#9a9aa6" : StatusColorHex);
+
+    partial void OnStatusColorHexChanged(string value) => OnPropertyChanged(nameof(StatusBrush));
+
+    public bool HasSavedKey => Config.HasApiKey;
+    public bool IsAntigravityCli => Kind == ProviderKind.AntigravityCli;
+    public string KeyHint => "Managed via agy login (Windows Credential Manager)";
+    public string KeyLabel => "Authentication";
+    public int ModelCount => Config.CachedModels.Count;
+    public string KindLabel => "agy acp";
+
+    public ProviderEditorViewModel(ProviderConfig config, Action<ProviderEditorViewModel>? onEnabledToggled = null)
+    {
+        Config = config;
+        _onEnabledToggled = onEnabledToggled;
+        Name = config.Name;
+        Kind = config.Kind;
+        BaseUrl = config.BaseUrl;
+        OrganizationId = config.OrganizationId;
+        DefaultModel = config.DefaultModel;
+        Enabled = config.Enabled;
+        StatusText = "Antigravity CLI (agy acp)";
+        StatusColorHex = "#60a5fa";
+        _isInitialized = true;
+    }
+
+    partial void OnEnabledChanged(bool value)
+    {
+        if (!_isInitialized)
+        {
+            return;
+        }
+        _onEnabledToggled?.Invoke(this);
+    }
+
+    public void NotifyKeyUpdated()
+    {
+        OnPropertyChanged(nameof(HasSavedKey));
+        OnPropertyChanged(nameof(KeyHint));
+        OnPropertyChanged(nameof(ModelCount));
+    }
+}
+
+public sealed class AutocompleteSuggestion
+{
+    public string Kind { get; set; } = "@"; // @ or /
+    public string Title { get; set; } = string.Empty;
+    public string Subtitle { get; set; } = string.Empty;
+    public string InsertValue { get; set; } = string.Empty;
+    public string FullPath { get; set; } = string.Empty;
+    public string IconName { get; set; } = "file";
+}
+
+public sealed partial class PendingApprovalViewModel : ObservableObject
+{
+    public string ToolName { get; set; } = string.Empty;
+    public string ArgumentsPreview { get; set; } = string.Empty;
+    public string RiskLabel { get; set; } = "File Write";
+    public TaskCompletionSource<AgyDesk.Core.Agent.ToolApprovalDecision> Tcs { get; } = new();
+}
+
+public sealed partial class EffortOptionViewModel : ObservableObject
+{
+    public ThinkingEffort Effort { get; set; }
+    public string Label { get; set; } = string.Empty;
+    public string Subtitle { get; set; } = string.Empty;
+    [ObservableProperty] private bool _isSelected;
+}
+
+public sealed partial class ModelListItemViewModel : ObservableObject
+{
+    public ModelDescriptor Model { get; }
+
+    [ObservableProperty] private ThinkingEffort _activeEffort;
+    [ObservableProperty] private bool _isSelected;
+    [ObservableProperty] private string _displayNameOverride = string.Empty;
+    [ObservableProperty] private string _secondaryLabelOverride = string.Empty;
+
+    public bool IsOrchestratorGroup { get; init; }
+    public bool IsSubModel { get; init; }
+    public System.Collections.ObjectModel.ObservableCollection<ModelListItemViewModel> SubModels { get; } = [];
+
+    public string DisplayName => !string.IsNullOrWhiteSpace(DisplayNameOverride) ? DisplayNameOverride : Model.DisplayName;
+    public string ModelId => Model.Id;
+    public string ProviderId => Model.ProviderId;
+    public string ProviderName => Model.ProviderName;
+    public bool SupportsReasoning => Model.SupportsReasoning;
+    public string EffortDetectionNote => Model.EffortDetectionNote;
+    public IReadOnlyList<ThinkingEffort> SupportedEfforts => Model.SupportedEfforts;
+    public bool HasMultipleEfforts => SupportedEfforts.Count > 1;
+    public bool ShowChevron => IsOrchestratorGroup || HasMultipleEfforts;
+    public bool ShowIcon => !IsOrchestratorGroup;
+
+    public string ActiveEffortLabel
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(SecondaryLabelOverride))
+            {
+                return SecondaryLabelOverride;
+            }
+            if (!HasMultipleEfforts && ActiveEffort == ThinkingEffort.Standard)
+            {
+                return string.Empty;
+            }
+            return AgyDesk.Core.Providers.ModelEffortDetector.GetDisplayLabel(ActiveEffort);
+        }
+    }
+
+    public bool HasActiveEffortLabel => !string.IsNullOrWhiteSpace(ActiveEffortLabel);
+
+    public string IconName
+    {
+        get
+        {
+            var probe = $"{Model.Id} {DisplayName}".ToLowerInvariant();
+            if (probe.Contains("claude")) return "claude";
+            if (Model.Id.Equals("auto", StringComparison.OrdinalIgnoreCase)) return "bot";
+            if (probe.Contains("gemini") || probe.Contains("neon") || probe.Contains("carbon") || probe.Contains("helium") || probe.Contains("hydrogen"))
+            {
+                return "gemini";
+            }
+            return "sparkles";
+        }
+    }
+
+    public IBrush IconBrush
+    {
+        get
+        {
+            var probe = $"{Model.Id} {DisplayName}".ToLowerInvariant();
+            if (probe.Contains("claude")) return SolidColorBrush.Parse("#D97757");
+            if (probe.Contains("gemini") || probe.Contains("neon") || probe.Contains("carbon") || probe.Contains("helium") || probe.Contains("hydrogen"))
+            {
+                return SolidColorBrush.Parse("#3689FF");
+            }
+            return SolidColorBrush.Parse("#a78bfa");
+        }
+    }
+
+    public ModelListItemViewModel(ModelDescriptor model, ThinkingEffort activeEffort, bool isSelected)
+    {
+        Model = model;
+        ActiveEffort = activeEffort;
+        IsSelected = isSelected;
+    }
+
+    partial void OnActiveEffortChanged(ThinkingEffort value)
+    {
+        OnPropertyChanged(nameof(ActiveEffortLabel));
+        OnPropertyChanged(nameof(HasActiveEffortLabel));
+    }
+
+    partial void OnSecondaryLabelOverrideChanged(string value)
+    {
+        OnPropertyChanged(nameof(ActiveEffortLabel));
+        OnPropertyChanged(nameof(HasActiveEffortLabel));
+    }
+}
+
+public sealed class AgyQuotaBucketViewModel
+{
+    public string Label { get; init; } = string.Empty;
+    public string ResetLabel { get; init; } = string.Empty;
+    public bool HasResetLabel => !string.IsNullOrWhiteSpace(ResetLabel);
+    public string RemainingText { get; init; } = string.Empty;
+    public double RemainingRatio { get; init; }
+    public IBrush RemainingTextBrush { get; init; } = SolidColorBrush.Parse("#9a9aa6");
+    public IBrush RingBrush { get; init; } = SolidColorBrush.Parse("#34d399");
+
+    public static AgyQuotaBucketViewModel FromModel(AgyQuotaBucket bucket) => new()
+    {
+        Label = bucket.Label,
+        ResetLabel = bucket.ResetLabel,
+        RemainingText = bucket.RemainingText,
+        RemainingRatio = bucket.RemainingRatio,
+        RemainingTextBrush = SolidColorBrush.Parse(bucket.RemainingTextColorHex),
+        RingBrush = SolidColorBrush.Parse(bucket.RingColorHex)
+    };
+}
+
+public sealed class AgyQuotaGroupViewModel
+{
+    public string Name { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public System.Collections.ObjectModel.ObservableCollection<AgyQuotaBucketViewModel> Buckets { get; } = [];
+
+    public static AgyQuotaGroupViewModel FromModel(AgyQuotaGroup group)
+    {
+        var vm = new AgyQuotaGroupViewModel
+        {
+            Name = group.Name,
+            Description = group.Description
+        };
+        foreach (var b in group.Buckets)
+        {
+            vm.Buckets.Add(AgyQuotaBucketViewModel.FromModel(b));
+        }
+        return vm;
+    }
+}
+
+public sealed partial class ProviderModelGroupViewModel : ObservableObject
+{
+    public string ProviderId { get; set; } = string.Empty;
+    public string ProviderName { get; set; } = string.Empty;
+    public ProviderKind ProviderKind { get; set; }
+    public int TotalCount { get; set; }
+
+    [ObservableProperty] private bool _isExpanded = true;
+
+    public System.Collections.ObjectModel.ObservableCollection<ModelListItemViewModel> Models { get; } = [];
+
+    public string HeaderCountText => $"{Models.Count}";
+    public string ChevronIcon => IsExpanded ? "chevron-down" : "chevron-right";
+
+    partial void OnIsExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ChevronIcon));
+    }
+}
+
+public sealed class ProviderUsageHoverItem
+{
+    public string ProviderName { get; set; } = string.Empty;
+    public string RequestsText { get; set; } = "0 req";
+    public string TokensText { get; set; } = "0 tok";
+    public string CostText { get; set; } = "$0.0000";
+    public double UsageRatio { get; set; }
+}
+
+// Item pilihan titik /rewind & /undo dalam modal Rewind Conversation
+public sealed partial class RewindCheckpointViewModel : ObservableObject
+{
+    public RewindCheckpoint Checkpoint { get; }
+
+    [ObservableProperty] private bool _isSelected;
+
+    public int MessageIndex => Checkpoint.MessageIndex;
+    public int TurnNumber => Checkpoint.TurnNumber;
+    public string TurnBadge => $"#{Checkpoint.TurnNumber}";
+    public string PromptPreview => Checkpoint.PromptPreview;
+    public int MessagesToRemove => Checkpoint.MessagesToRemove;
+    public int RevertibleFileCount => Checkpoint.RevertibleFileCount;
+    public int BinaryFileCount => Checkpoint.BinaryFileCount;
+    public bool HasAffectedFiles => RevertibleFileCount > 0 || BinaryFileCount > 0;
+    public string RelativeTimeText => Checkpoint.Timestamp.ToLocalTime().ToString("HH:mm");
+
+    public string FileImpactSummary
+    {
+        get
+        {
+            var parts = new List<string> { $"{MessagesToRemove} {(MessagesToRemove == 1 ? "message" : "messages")}" };
+            if (RevertibleFileCount > 0)
+            {
+                parts.Add($"{RevertibleFileCount} {(RevertibleFileCount == 1 ? "file" : "files")} modified");
+            }
+            if (BinaryFileCount > 0)
+            {
+                parts.Add($"{BinaryFileCount} binary");
+            }
+            return string.Join(" · ", parts);
+        }
+    }
+
+    public IBrush RowBackground => IsSelected ? SolidColorBrush.Parse("#1d2436") : SolidColorBrush.Parse("#121217");
+    public IBrush RowBorderBrush => IsSelected ? SolidColorBrush.Parse("#3b82f6") : SolidColorBrush.Parse("#24242c");
+
+    partial void OnIsSelectedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(RowBackground));
+        OnPropertyChanged(nameof(RowBorderBrush));
+    }
+
+    public RewindCheckpointViewModel(RewindCheckpoint checkpoint)
+    {
+        Checkpoint = checkpoint;
+    }
+}

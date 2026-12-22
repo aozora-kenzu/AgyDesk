@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AgyDesk.App/AgyDesk.App.csproj" />
+    <Project Path="src/AgyDesk.Core/AgyDesk.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AgyDesk.Core.Tests/AgyDesk.Core.Tests.csproj" />
+  </Folder>
+</Solution>
