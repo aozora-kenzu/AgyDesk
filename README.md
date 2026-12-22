@@ -2,7 +2,7 @@
   <img src="src/AgyDesk.App/Assets/appicon.png" width="96" alt="AgyDesk Icon" />
 </p>
 
-<h1 align="center">AgyDesk v1 (v1.0.1)</h1>
+<h1 align="center">AgyDesk v1 (v1.0.2)</h1>
 
 <p align="center">
   Portable Windows desktop workspace dedicated to Google Antigravity CLI (<code>agy acp</code>), built with .NET 10, Avalonia UI 12, and CommunityToolkit.Mvvm.
@@ -75,7 +75,7 @@
 
 ## Portable Setup & Directory Layout
 
-Download `AgyDesk.exe` (or extract `AgyDesk-v1.0.1-win-x64-portable.zip`) into any writable folder and run it directly:
+Download `AgyDesk.exe` (or extract `AgyDesk-v1.0.2-win-x64-portable.zip`) into any writable folder and run it directly:
 
 ```text
 AgyDesk/

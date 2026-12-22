@@ -433,8 +433,9 @@ public sealed partial class ChatView : UserControl
 
     private void OnSelectSshHostClick(object? sender, RoutedEventArgs e)
     {
+        var host = (sender as Button)?.Tag as SshHostConfig ?? (sender as Control)?.DataContext as SshHostConfig;
         HostSelectorButton.Flyout?.Hide();
-        if (sender is Button { Tag: SshHostConfig host })
+        if (host is not null)
         {
             Vm?.SelectSshHostCommand.Execute(host);
         }
@@ -448,8 +449,10 @@ public sealed partial class ChatView : UserControl
 
     private void OnSelectProjectClick(object? sender, RoutedEventArgs e)
     {
+        // Baca Tag/DataContext sebelum Hide() karena Avalonia melepas DataContext & binding Flyout secara sinkron saat ditutup
+        var proj = (sender as Button)?.Tag as ProjectItem ?? (sender as Control)?.DataContext as ProjectItem;
         ProjectSelectorButton.Flyout?.Hide();
-        if (sender is Button { Tag: ProjectItem proj })
+        if (proj is not null)
         {
             Vm?.SelectProjectCommand.Execute(proj);
         }
@@ -463,8 +466,9 @@ public sealed partial class ChatView : UserControl
 
     private void OnCheckoutBranchClick(object? sender, RoutedEventArgs e)
     {
+        var branch = (sender as Button)?.Tag as string ?? (sender as Control)?.DataContext as string;
         BranchSelectorButton.Flyout?.Hide();
-        if (sender is Button { Tag: string branch })
+        if (!string.IsNullOrWhiteSpace(branch))
         {
             _ = Vm?.CheckoutBranchCommand.ExecuteAsync(branch);
         }
@@ -478,8 +482,9 @@ public sealed partial class ChatView : UserControl
 
     private void OnInsertPrefixClick(object? sender, RoutedEventArgs e)
     {
+        var prefix = (sender as Button)?.Tag as string;
         AddContextButton.Flyout?.Hide();
-        if (sender is Button { Tag: string prefix })
+        if (!string.IsNullOrEmpty(prefix))
         {
             Vm?.InsertPrefixCommand.Execute(prefix);
             PromptBox.Focus();
@@ -494,8 +499,9 @@ public sealed partial class ChatView : UserControl
 
     private void OnSelectWorkspaceModeClick(object? sender, RoutedEventArgs e)
     {
+        var mode = (sender as Button)?.Tag as string;
         WorkspaceModeButton.Flyout?.Hide();
-        if (sender is Button { Tag: string mode })
+        if (!string.IsNullOrEmpty(mode))
         {
             Vm?.SetWorkspaceModeCommand.Execute(mode);
         }
@@ -503,8 +509,9 @@ public sealed partial class ChatView : UserControl
 
     private void OnSelectPermissionClick(object? sender, RoutedEventArgs e)
     {
+        var mode = (sender as Button)?.Tag as string;
         PermissionSelectorButton.Flyout?.Hide();
-        if (sender is Button { Tag: string mode })
+        if (!string.IsNullOrEmpty(mode))
         {
             Vm?.SetPermissionModeCommand.Execute(mode);
         }

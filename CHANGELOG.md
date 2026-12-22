@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.2] - 2026-12-22
+Fix composer Project, SSH Host, and Git Branch flyout selection.
+
+### Fixed
+- **Composer Project, SSH Host & Git Branch Flyout Selection (`ChatView.axaml`, `ChatView.axaml.cs`):** Read bound `Tag` / `DataContext` values before calling `Flyout.Hide()` so Avalonia does not clear the binding before executing the selection command, and wrapped the Project, Git Branch, and SSH Host flyout lists in bounded `ScrollViewer` containers with ellipsis trimming.
+
 ## [1.0.1] - 2026-12-22
 Fix chat auto-scroll jumping up during AI streaming and reply completion.
 
