@@ -54,12 +54,12 @@
         </StackPanel>
       </Grid>
 
-      <!-- ACTIVE CONVERSATION (Tervirtualisasi via VirtualizingStackPanel) -->
+      <!-- ACTIVE CONVERSATION (StackPanel agar tinggi pesan dinamis tidak melompat akibat re-anchoring virtualisasi) -->
       <Grid Grid.Row="0" IsVisible="{Binding !ShowEmptyState}" ClipToBounds="True">
         <ItemsControl x:Name="MessagesItemsControl" ItemsSource="{Binding Messages}">
           <ItemsControl.ItemsPanel>
             <ItemsPanelTemplate>
-              <VirtualizingStackPanel />
+              <StackPanel />
             </ItemsPanelTemplate>
           </ItemsControl.ItemsPanel>
           <ItemsControl.Template>

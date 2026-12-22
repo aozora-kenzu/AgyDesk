@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-22
+Fix chat auto-scroll jumping up during AI streaming and reply completion.
+
+### Fixed
+- **Stable Sticky Auto-Scroll in Chat (`ChatView.axaml`, `ChatView.axaml.cs`, `ChatScrollVisibilityHelper`):** Replaced `VirtualizingStackPanel` in the chat message list with `StackPanel` to eliminate estimated-height re-anchoring jumps when assistant replies expand or finalize.
+- **Explicit User Scroll Input Tracking:** Tracked real user scroll gestures (mouse wheel, scrollbar drag, navigation keys) so layout reflows during streaming or `FinishStreaming` never falsely unpin auto-scroll, while manual upward scrolling still unpins immediately.
+- **Child Bring-Into-View Suppression & Post-Layout Pin:** Suppressed unexpected `RequestBringIntoViewEvent` bubbling from child controls (`MarkdownView`, `AvaloniaEdit`, action bar) while auto-scroll is pinned, added a post-layout bottom pin pass, and ensured cancel/error turn completions keep the latest message in view.
+
 ## [1.0.0] - 2026-12-22
 Initial portable Windows desktop workspace dedicated to Antigravity CLI (agy).
 
