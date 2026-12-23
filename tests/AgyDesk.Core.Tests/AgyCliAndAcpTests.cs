@@ -511,4 +511,66 @@ public sealed class AgyCliAndAcpTests
             if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
         }
     }
+
+    [Fact]
+    public void AgyCliBinaryService_And_AgyAcpClient_PreserveTsvDisplayNamesAndHealRawCachedNames()
+    {
+        // Output TSV asli dari `agy models` v1.6.3
+        var tsvOut = """
+            gemini-4-neon-high	Gemini Neon (High)
+            gemini-4-neon-xhigh	Gemini Neon (XHigh)
+            gemini-4-neon-medium	Gemini Neon (Medium)
+            gemini-4-neon-low	Gemini Neon (Low)
+            gemini-4-carbon-medium	Gemini Carbon (Medium)
+            gemini-4-carbon-high	Gemini Carbon (High)
+            gemini-4-carbon-low	Gemini Carbon (Low)
+            gemini-pro-orchestrator-neon	Orchestrator (Neon)
+            gemini-pro-orchestrator	Orchestrator (Carbon)
+            claude-opus-5-5-low	Claude Opus 5.5 (Low)
+            claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+            claude-opus-5-5-high	Claude Opus 5.5 (High)
+            """;
+
+        var entries = AgyCliBinaryService.ParseModelEntriesCliOutput(tsvOut);
+        Assert.Equal(12, entries.Count);
+        Assert.Equal(("gemini-4-neon-high", "Gemini Neon (High)"), entries[0]);
+        Assert.Equal(("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"), entries[7]);
+        Assert.Equal(("gemini-pro-orchestrator", "Orchestrator (Carbon)"), entries[8]);
+        Assert.Equal(("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"), entries[9]);
+
+        var collapsed = AgyAcpClient.CollapseFlatModelVariants(entries);
+        Assert.Equal(5, collapsed.BaseModels.Count);
+        Assert.Equal(("gemini-4-neon", "Gemini Neon"), collapsed.BaseModels[0]);
+        Assert.Equal(("gemini-4-carbon", "Gemini Carbon"), collapsed.BaseModels[1]);
+        Assert.Equal(("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"), collapsed.BaseModels[2]);
+        Assert.Equal(("gemini-pro-orchestrator", "Orchestrator (Carbon)"), collapsed.BaseModels[3]);
+        Assert.Equal(("claude-opus-5-5", "Claude Opus 5.5"), collapsed.BaseModels[4]);
+
+        Assert.Equal([ThinkingEffort.Low, ThinkingEffort.Medium, ThinkingEffort.High, ThinkingEffort.ExtraHigh], collapsed.EffortsByBaseId["gemini-4-neon"]);
+        Assert.Equal([ThinkingEffort.Low, ThinkingEffort.Medium, ThinkingEffort.High], collapsed.EffortsByBaseId["gemini-4-carbon"]);
+        Assert.Equal([ThinkingEffort.Low, ThinkingEffort.Medium, ThinkingEffort.High], collapsed.EffortsByBaseId["claude-opus-5-5"]);
+        Assert.False(collapsed.EffortsByBaseId.ContainsKey("gemini-pro-orchestrator-neon"));
+
+        // Fallback tanpa DisplayName harus memformat dari baseId (tanpa suffix level dobel)
+        var fallbackCollapsed = AgyAcpClient.CollapseFlatModelVariants(
+        [
+            ("gemini-4-hydrogen-high", string.Empty),
+            ("claude-sonnet-5-5-low", string.Empty),
+            ("gemini-pro-orchestrator-neon", string.Empty),
+            ("gemini-pro-orchestrator", string.Empty)
+        ]);
+        Assert.Equal(("gemini-4-hydrogen", "Gemini 4 Hydrogen"), fallbackCollapsed.BaseModels[0]);
+        Assert.Equal(("claude-sonnet-5-5", "Claude Sonnet 5.5"), fallbackCollapsed.BaseModels[1]);
+        Assert.Equal(("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"), fallbackCollapsed.BaseModels[2]);
+        Assert.Equal(("gemini-pro-orchestrator", "Orchestrator (Carbon)"), fallbackCollapsed.BaseModels[3]);
+
+        // Pemulihan otomatis nama cache lama yang tercemar huruf kecil + suffix dobel
+        Assert.Equal("Gemini 4 Neon", AgyAcpClient.NormalizeModelDisplayName("gemini-4-neon", "gemini 4 neon high"));
+        Assert.Equal("Claude Opus 5.5", AgyAcpClient.NormalizeModelDisplayName("claude-opus-5-5", "claude opus 5 5 low"));
+        Assert.Equal("Orchestrator (Neon)", AgyAcpClient.NormalizeModelDisplayName("gemini-pro-orchestrator-neon", "gemini pro orchestrator neon"));
+        Assert.Equal("Orchestrator (Carbon)", AgyAcpClient.NormalizeModelDisplayName("gemini-pro-orchestrator", "gemini pro orchestrator"));
+        // Nama resmi tetap dipertahankan apa adanya
+        Assert.Equal("Gemini Neon", AgyAcpClient.NormalizeModelDisplayName("gemini-4-neon", "Gemini Neon"));
+        Assert.Equal("Orchestrator (Neon)", AgyAcpClient.NormalizeModelDisplayName("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"));
+    }
 }

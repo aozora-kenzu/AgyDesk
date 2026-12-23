@@ -971,7 +971,7 @@
                                Placement="RightEdgeAlignedTop"
                                HorizontalOffset="10"
                                IsLightDismissEnabled="False">
-                          <Border Width="235"
+                          <Border Width="250"
                                   Background="#16161a"
                                   BorderBrush="#2f2f38"
                                   BorderThickness="1"
@@ -989,10 +989,10 @@
                                           Tag="{Binding}">
                                     <Grid ColumnDefinitions="16,*,Auto,Auto" ColumnSpacing="8">
                                       <controls:SvgIcon Grid.Column="0" IconName="{Binding IconName}" Width="13" Height="13" Foreground="{Binding IconBrush}" VerticalAlignment="Center" />
-                                      <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
-                                        <TextBlock Text="{Binding DisplayName}" FontSize="12" FontWeight="Medium" Foreground="#f3f4f6" VerticalAlignment="Center" />
-                                        <TextBlock Text="{Binding ActiveEffortLabel}" IsVisible="{Binding HasActiveEffortLabel}" FontSize="11" Foreground="#71717a" VerticalAlignment="Center" />
-                                      </StackPanel>
+                                      <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="6" VerticalAlignment="Center">
+                                        <TextBlock Grid.Column="0" Text="{Binding DisplayName}" FontSize="12" FontWeight="Medium" Foreground="#f3f4f6" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="1" Text="{Binding ActiveEffortLabel}" IsVisible="{Binding HasActiveEffortLabel}" FontSize="11" Foreground="#71717a" VerticalAlignment="Center" />
+                                      </Grid>
                                       <controls:SvgIcon Grid.Column="2" IconName="check" Width="12" Height="12" Foreground="#34d399" IsVisible="{Binding IsSelected}" VerticalAlignment="Center" />
                                       <controls:SvgIcon Grid.Column="3" IconName="chevron-right" Width="11" Height="11" Foreground="#666672" IsVisible="{Binding ShowChevron}" VerticalAlignment="Center" />
                                     </Grid>

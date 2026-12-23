@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.4] - 2026-12-23
+Fix agy v1.6.3 model naming fallback and Orchestrator submenu layout.
+
+### Fixed
+- **Official Display Names in `agy models` Fallback (`AgyCliBinaryService`, `AgyAcpClient`):** Preserved `<id>\t<Display Name>` TSV pairs and JSON display names in `TryListModelEntriesCliAsync` / `ParseModelEntriesCliOutput`, hardened `CollapseFlatModelVariants`, `StripDisplayNameEffortSuffix`, and `FormatModelName` to format from `baseId` without duplicate lowercase effort suffixes (e.g. `gemini 4 hydrogen high Low` or `claude opus 5 5 low Low`), and logged a warning when `agy acp` returns zero models before falling back.
+- **Automatic Cache Healing & Orchestrator Submenu Clipping (`AgyAcpClient`, `MainWindowViewModel`, `ChatView.axaml`):** Added `NormalizeModelDisplayName` to auto-heal raw cached names in `providers.json` on load, kept Orchestrator sub-models cleanly summarized (`Gemini Neon`, `Gemini Carbon`), widened `OrchestratorHoverPopup` to `250px`, and added `CharacterEllipsis` trimming so sub-model labels never clip mid-word.
+
 ## [1.0.3] - 2026-12-22
 Add Reverse Infinite Scroll and Sliding Window for long chat sessions.
 

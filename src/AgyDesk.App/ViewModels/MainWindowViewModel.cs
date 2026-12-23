@@ -915,6 +915,10 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
                 m.ProviderId = p.Id;
                 m.ProviderName = p.Name;
                 m.ProviderKind = p.Kind;
+                if (p.Kind == ProviderKind.AntigravityCli)
+                {
+                    m.DisplayName = AgyAcpClient.NormalizeModelDisplayName(m.Id, m.DisplayName);
+                }
                 ModelEffortDetector.Apply(m);
                 AvailableModels.Add(m);
             }
@@ -943,7 +947,7 @@ public sealed partial class MainWindowViewModel : ObservableObject, IDisposable
 
     private static string FormatOrchestratorSubModelName(ModelDescriptor model)
     {
-        var name = model.DisplayName ?? string.Empty;
+        var name = AgyAcpClient.NormalizeModelDisplayName(model.Id, model.DisplayName);
         var openIdx = name.IndexOf('(');
         var closeIdx = name.LastIndexOf(')');
         if (openIdx >= 0 && closeIdx > openIdx)

@@ -181,10 +181,11 @@ public sealed class AgyAcpClient
         // Lengkapi atau fallback dengan `agy models` bila ACP tidak mengembalikan daftar model eksplisit
         if (allowCliFallback && models.Count == 1)
         {
-            var (ok, _, cliModels) = await _binaryService.TryListModelsCliAsync(settings?.AgyExecutablePath, ct);
+            _log.Warn("AgyACP", "ACP session/new returned 0 explicit models; falling back to `agy models`.");
+            var (ok, _, cliModels) = await _binaryService.TryListModelEntriesCliAsync(settings?.AgyExecutablePath, ct);
             if (ok)
             {
-                var grouped = CollapseFlatModelVariants(cliModels.Select(id => (id, FormatModelName(id))).ToList());
+                var grouped = CollapseFlatModelVariants(cliModels);
                 foreach (var entry in grouped.BaseModels)
                 {
                     if (IsAutoModel(entry.Id) || !seen.Add(entry.Id)) continue;
@@ -746,7 +747,8 @@ public sealed class AgyAcpClient
         {
             if (string.IsNullOrWhiteSpace(rawId)) continue;
             var (baseId, parsedEffort) = SplitModelIdEffortSuffix(rawId.Trim());
-            var baseName = StripDisplayNameEffortSuffix(string.IsNullOrWhiteSpace(rawName) ? FormatModelName(baseId) : rawName.Trim());
+            var candidateName = string.IsNullOrWhiteSpace(rawName) ? FormatModelName(baseId) : rawName.Trim();
+            var baseName = StripDisplayNameEffortSuffix(candidateName, stripUnparenthesized: parsedEffort.HasValue);
 
             if (seenBase.Add(baseId))
             {
@@ -799,18 +801,32 @@ public sealed class AgyAcpClient
         return (modelId, null);
     }
 
-    internal static string StripDisplayNameEffortSuffix(string displayName)
+    internal static string StripDisplayNameEffortSuffix(string displayName, bool stripUnparenthesized = false)
     {
         if (string.IsNullOrWhiteSpace(displayName)) return string.Empty;
-        var suffixes = new[] { " (Low)", " (Medium)", " (High)", " (XHigh)", " (Extra)", " (Extra High)", " (Max)" };
-        foreach (var s in suffixes)
+        var trimmed = displayName.Trim();
+        var parenthesizedSuffixes = new[] { " (Low)", " (Medium)", " (High)", " (XHigh)", " (Extra)", " (Extra High)", " (Max)" };
+        foreach (var s in parenthesizedSuffixes)
         {
-            if (displayName.EndsWith(s, StringComparison.OrdinalIgnoreCase))
+            if (trimmed.EndsWith(s, StringComparison.OrdinalIgnoreCase))
             {
-                return displayName[..^s.Length].Trim();
+                return trimmed[..^s.Length].Trim();
             }
         }
-        return displayName.Trim();
+
+        if (stripUnparenthesized)
+        {
+            var plainSuffixes = new[] { " Extra High", " XHigh", " Extra", " Medium", " High", " Low", " Max" };
+            foreach (var s in plainSuffixes)
+            {
+                if (trimmed.Length > s.Length && trimmed.EndsWith(s, StringComparison.OrdinalIgnoreCase))
+                {
+                    return trimmed[..^s.Length].Trim();
+                }
+            }
+        }
+
+        return trimmed;
     }
 
     internal static List<string> ParseConfigOptionValues(JsonElement? resultEl, string targetConfigId)
@@ -1616,8 +1632,93 @@ public sealed class AgyAcpClient
         return null;
     }
 
-    private static string FormatModelName(string id)
-        => id.Replace('-', ' ').Replace('_', ' ');
+    public static string NormalizeModelDisplayName(string id, string? displayName)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return (displayName ?? string.Empty).Trim();
+        }
+
+        var trimmedId = id.Trim();
+        if (IsAutoModel(trimmedId))
+        {
+            return string.IsNullOrWhiteSpace(displayName) ? AutoModelDisplayName : displayName.Trim();
+        }
+
+        if (string.IsNullOrWhiteSpace(displayName))
+        {
+            return FormatModelName(trimmedId);
+        }
+
+        var trimmedName = displayName.Trim();
+        var (baseId, _) = SplitModelIdEffortSuffix(trimmedId);
+        var rawLowerBase = baseId.Replace('-', ' ').Replace('_', ' ');
+        var strippedLower = StripDisplayNameEffortSuffix(trimmedName, stripUnparenthesized: true);
+
+        // Perbaiki otomatis nama cache lama yang tercemar ID mentah huruf kecil / suffix ganda (mis. "gemini 4 neon high", "claude opus 5 5 low", "gemini pro orchestrator neon")
+        if (trimmedName.Equals(trimmedId, StringComparison.OrdinalIgnoreCase) ||
+            (trimmedName == trimmedName.ToLowerInvariant() && strippedLower.Equals(rawLowerBase, StringComparison.OrdinalIgnoreCase)))
+        {
+            return FormatModelName(baseId);
+        }
+
+        return StripDisplayNameEffortSuffix(trimmedName, stripUnparenthesized: false);
+    }
+
+    internal static string FormatModelName(string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return string.Empty;
+        var trimmed = id.Trim();
+        if (trimmed.Equals("gemini-pro-orchestrator", StringComparison.OrdinalIgnoreCase))
+        {
+            return "Orchestrator (Carbon)";
+        }
+        if (trimmed.StartsWith("gemini-pro-orchestrator-", StringComparison.OrdinalIgnoreCase))
+        {
+            var suffix = trimmed["gemini-pro-orchestrator-".Length..];
+            var formattedVariant = FormatTokenizedName(suffix);
+            return string.IsNullOrWhiteSpace(formattedVariant) ? "Orchestrator" : $"Orchestrator ({formattedVariant})";
+        }
+
+        var (baseId, _) = SplitModelIdEffortSuffix(trimmed);
+        return FormatTokenizedName(baseId);
+    }
+
+    private static string FormatTokenizedName(string raw)
+    {
+        var tokens = raw.Split(['-', '_', ' '], StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return raw.Trim();
+
+        var formatted = new List<string>(tokens.Length);
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            var token = tokens[i];
+            // Gabungkan pasangan angka versi berurutan (mis. "5", "5" -> "5.5")
+            if (i + 1 < tokens.Length &&
+                token.All(char.IsDigit) &&
+                tokens[i + 1].All(char.IsDigit))
+            {
+                formatted.Add($"{token}.{tokens[i + 1]}");
+                i++;
+                continue;
+            }
+
+            if (token.Equals("gpt", StringComparison.OrdinalIgnoreCase))
+            {
+                formatted.Add("GPT");
+            }
+            else if (token.Length > 1)
+            {
+                formatted.Add(char.ToUpperInvariant(token[0]) + token[1..].ToLowerInvariant());
+            }
+            else
+            {
+                formatted.Add(token.ToUpperInvariant());
+            }
+        }
+
+        return string.Join(' ', formatted);
+    }
 
     private static AgentStepKind MapToolKind(string kind, string title)
     {

@@ -515,6 +515,14 @@ public sealed partial class AgyCliBinaryService
         string? customExecutablePath = null,
         CancellationToken ct = default)
     {
+        var (ok, msg, entries) = await TryListModelEntriesCliAsync(customExecutablePath, ct);
+        return (ok, msg, entries.Select(e => e.Id).ToList());
+    }
+
+    public async Task<(bool Success, string Message, List<(string Id, string DisplayName)> Models)> TryListModelEntriesCliAsync(
+        string? customExecutablePath = null,
+        CancellationToken ct = default)
+    {
         var binary = await DetectAsync(customExecutablePath, ct);
         if (!binary.IsInstalled)
         {
@@ -533,7 +541,7 @@ public sealed partial class AgyCliBinaryService
             return (false, string.IsNullOrWhiteSpace(stderr) ? "agy models returned no output." : stderr.Trim(), []);
         }
 
-        var parsed = ParseModelsCliOutput(stdout);
+        var parsed = ParseModelEntriesCliOutput(stdout);
         return (parsed.Count > 0, $"Found {parsed.Count} models via agy models.", parsed);
     }
 
@@ -623,8 +631,11 @@ public sealed partial class AgyCliBinaryService
     }
 
     internal static List<string> ParseModelsCliOutput(string? stdout)
+        => ParseModelEntriesCliOutput(stdout).Select(e => e.Id).ToList();
+
+    internal static List<(string Id, string DisplayName)> ParseModelEntriesCliOutput(string? stdout)
     {
-        var results = new List<string>();
+        var results = new List<(string Id, string DisplayName)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(stdout)) return results;
 
@@ -634,7 +645,7 @@ public sealed partial class AgyCliBinaryService
             try
             {
                 using var doc = JsonDocument.Parse(trimmed);
-                ExtractModelIdsFromJson(doc.RootElement, results, seen);
+                ExtractModelEntriesFromJson(doc.RootElement, results, seen);
                 if (results.Count > 0) return results;
             }
             catch { }
@@ -654,7 +665,25 @@ public sealed partial class AgyCliBinaryService
             }
 
             line = line.TrimStart('*', '-', '•', '>', ' ');
-            var token = line.Split([' ', '\t', '|'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+            string? token;
+            var displayName = string.Empty;
+
+            // Format standar `agy models` (TSV): "<modelId>\t<Display Name>"
+            var tabIdx = line.IndexOf('\t');
+            if (tabIdx > 0)
+            {
+                token = line[..tabIdx].Trim();
+                var rest = line[(tabIdx + 1)..].Split('\t', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+                if (!string.IsNullOrWhiteSpace(rest))
+                {
+                    displayName = rest;
+                }
+            }
+            else
+            {
+                token = line.Split([' ', '\t', '|'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault()?.Trim();
+            }
+
             if (!string.IsNullOrWhiteSpace(token) &&
                 token.Length >= 3 &&
                 token.Any(char.IsLetter) &&
@@ -662,7 +691,7 @@ public sealed partial class AgyCliBinaryService
             {
                 if (seen.Add(token))
                 {
-                    results.Add(token);
+                    results.Add((token, displayName));
                 }
             }
         }
@@ -670,7 +699,7 @@ public sealed partial class AgyCliBinaryService
         return results;
     }
 
-    private static void ExtractModelIdsFromJson(JsonElement el, List<string> list, HashSet<string> seen)
+    private static void ExtractModelEntriesFromJson(JsonElement el, List<(string Id, string DisplayName)> list, HashSet<string> seen)
     {
         if (el.ValueKind == JsonValueKind.Array)
         {
@@ -679,18 +708,40 @@ public sealed partial class AgyCliBinaryService
                 if (item.ValueKind == JsonValueKind.String)
                 {
                     var s = item.GetString()?.Trim();
-                    if (!string.IsNullOrWhiteSpace(s) && seen.Add(s)) list.Add(s);
+                    if (!string.IsNullOrWhiteSpace(s) && seen.Add(s)) list.Add((s, string.Empty));
                 }
                 else if (item.ValueKind == JsonValueKind.Object)
                 {
-                    foreach (var key in new[] { "id", "modelId", "name" })
+                    string? id = null;
+                    foreach (var key in new[] { "id", "modelId", "value", "name" })
                     {
                         if (item.TryGetProperty(key, out var val) && val.ValueKind == JsonValueKind.String)
                         {
                             var s = val.GetString()?.Trim();
-                            if (!string.IsNullOrWhiteSpace(s) && seen.Add(s)) list.Add(s);
-                            break;
+                            if (!string.IsNullOrWhiteSpace(s))
+                            {
+                                id = s;
+                                break;
+                            }
                         }
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(id) && seen.Add(id))
+                    {
+                        var displayName = string.Empty;
+                        foreach (var nameKey in new[] { "displayName", "name", "label" })
+                        {
+                            if (item.TryGetProperty(nameKey, out var nVal) && nVal.ValueKind == JsonValueKind.String)
+                            {
+                                var n = nVal.GetString()?.Trim();
+                                if (!string.IsNullOrWhiteSpace(n) && !n.Equals(id, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    displayName = n;
+                                    break;
+                                }
+                            }
+                        }
+                        list.Add((id, displayName));
                     }
                 }
             }
@@ -701,7 +752,7 @@ public sealed partial class AgyCliBinaryService
             {
                 if (el.TryGetProperty(prop, out var child))
                 {
-                    ExtractModelIdsFromJson(child, list, seen);
+                    ExtractModelEntriesFromJson(child, list, seen);
                 }
             }
         }
